@@ -210,6 +210,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
       "見﨑",
       "田之岡",
       "篠塚",
+      "鈴木",
       "その他"
     ];
 
