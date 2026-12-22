@@ -1950,12 +1950,12 @@ function changePreviousSettings() {
         body.appendChild(meta);
 
         if (
-          wizardState.mode === "返却" &&
+          (wizardState.mode === "返却" || details.currentState === "未点検") &&
           details.recordType !== "quantity"
         ) {
           const destinationInfo =
             getShipmentDestinationDisplay(
-              details.qrText
+              details.qrText, details.currentState
             );
 
           const destination =
@@ -5358,7 +5358,7 @@ scheduleClientMetrics_();
     }
 
     function getShipmentDestinationDisplay(
-      managementId
+      managementId, currentState
     ) {
       const key =
         normalizeLookupKey(
@@ -5377,7 +5377,16 @@ scheduleClientMetrics_();
         ) ||
         null;
 
-      if (!item) {
+      if (currentState === "未点検") {
+        const info = item && item.returnedAt ? item : {};
+        const customerName = String(info.customerName || "").trim();
+        const siteName = String(info.siteName || "").trim();
+        return {customerName, siteName, hasDestination:Boolean(customerName || siteName),
+          text:["返却日：" + formatShipmentDate(info.returnedAt),
+            "客先名：" + (customerName || "不明"),
+            "現場名：" + (siteName || "不明")].join("\n")};
+      }
+      if (!item || item.returnedAt) {
         return {
           hasDestination:false,
           customerName:"",
