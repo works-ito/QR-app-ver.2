@@ -879,13 +879,13 @@
       if (
         record.type === "machine" &&
         typeof wizardState !== "undefined" &&
-        wizardState.mode === "返却" &&
+        (wizardState.mode === "返却" || record.currentState === "未点検") &&
         typeof window.getShipmentDestinationDisplay ===
           "function"
       ) {
         const destinationInfo =
           window.getShipmentDestinationDisplay(
-            record.managedId
+            record.managedId, record.currentState
           );
 
         const destination =
