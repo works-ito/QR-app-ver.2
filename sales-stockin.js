@@ -18,7 +18,7 @@
     .then(function() { return loadScript("./sales-stockin-scan-enhancements.js?v=33"); })
     .then(function() { return loadScript("./sales-stockin-guards.js?v=33"); })
     .then(function() { return loadScript("./compact-scanner-dev.js?v=54"); })
-    .then(function() { return loadScript("./irregular-master-picker-dev.js?v=73"); })
+    .then(function() { return loadScript("./irregular-master-picker-dev.js?v=74"); })
     .then(function() { return loadScript("./irregular-entry-simplify-dev.js?v=77"); })
     .then(function() { return loadScript("./irregular-category-ui-tuning-dev.js?v=64"); })
     .then(function() { return loadScript("./irregular-simple-id-alias-dev.js?v=42"); })
