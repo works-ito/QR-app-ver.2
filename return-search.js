@@ -15,8 +15,11 @@
     #returnLookup button[aria-pressed=true]{background:#086660;color:white}
     #returnLookup button:disabled{opacity:.55}
     #returnLookup video{width:100%;max-height:30dvh;object-fit:cover;border-radius:10px;background:#122d33}
-    #rlList{max-height:29dvh;overflow:auto;margin-top:6px}
-    #rlList button{text-align:left;border:none;border-bottom:1px solid #dde8e8;border-radius:0;overflow-wrap:anywhere}
+    #rlList{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;max-height:36vh;overflow:auto;margin-top:8px}
+    #returnLookup #rlList button{overflow-wrap:anywhere;text-align:left;white-space:pre-line;font-size:15px;line-height:1.4}
+    #rlList small{display:block;color:#506569;margin-top:3px}
+    #returnLookup #rlPath{margin-bottom:8px;font-size:15px;text-align:left;background:#eff7f6}
+    #rlList span{grid-column:1/-1}
     #rlStatus{font-size:14px;margin:10px 0;color:#405961}
     #rlCards article{margin-top:10px;padding:12px;background:#eff7f6;border-radius:10px;overflow-wrap:anywhere;line-height:1.6;white-space:pre-line}
     #rlCards strong{display:block;font-size:17px}
@@ -24,7 +27,7 @@
     <header><h2 id="rlTitle">返却情報検索</h2><button id="rlClose">STARTに戻る</button></header>
     <nav><button id="rlScan">QR読取</button><button id="rlMaster">マスタから選択</button></nav>
     <video muted playsinline autoplay hidden></video>
-    <section hidden id="rlPicker"><input type="search" placeholder="管理番号・機種名で絞り込み" aria-label="管理番号・機種名で絞り込み"><div id="rlList"></div></section>
+    <section hidden id="rlPicker"><button id="rlPath" hidden></button><input type="search" placeholder="管理番号・機種名で絞り込み" aria-label="管理番号・機種名で絞り込み"><div id="rlList"></div></section>
     <div id="rlStatus" role="status"></div>
     <button id="rlRetry" hidden>再取得</button><div id="rlCards" aria-live="polite"></div>`;
   document.body.append(dialog);
@@ -63,18 +66,73 @@
     status.textContent=picker.hidden?'続けて次のQRを読み取れます。':'別の機械も選択できます。';
     dialog.scrollTop=0;
   }
+  const CATEGORY_ORDER = [
+    "解体機械","発電機","溶接機","照明系","散水機","高圧洗浄機",
+    "荷役機械","コンプレッサー関連","水中ポンプ系","タンク類","足場系",
+    "ハウス関連商品","トランシーバー関連商品","REC系","電動工具・汎用機械",
+    "保安機材","販売品"
+  ];
+
+  function categorySort(a,b) {
+    const ai = CATEGORY_ORDER.indexOf(a);
+    const bi = CATEGORY_ORDER.indexOf(b);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+    return a.localeCompare(b,"ja");
+  }
+
+  let category='', model='';
+  const path=$('#rlPath');
+  function navigate(group='',code=''){
+    category=group; model=code; input.value='';
+    input.placeholder=model?'管理番号で絞り込み':category?'機種名・管理番号で検索':'管理番号・機種名で直接検索';
+    path.hidden=!category;
+    path.textContent=model?'← '+category+' の機種選択に戻る':'← 大分類に戻る';
+    status.textContent=model?model+' の管理番号を選択してください。':category?category+' の機種を選択してください。':'大分類を選択してください。';
+    dialog.scrollTop=0;
+    list();
+  }
+  path.onclick=()=>navigate(model?category:'');
   function list(){
     const query=normalizeLookupKey(input.value);
     const target=$('#rlList');
     target.replaceChildren();
-    for(const row of rows){
-      if(query && !row.search.includes(query)) continue;
+    const filtered=rows.filter(r=>(!category||r.category===category)&&(!model||r.code===model)&&(!query||r.search.includes(query)));
+    function add(label,sub,action){
       const button=document.createElement('button');
-      button.textContent=row.id+'　'+row.name;
-      button.onclick=()=>{input.blur(); last=''; show(row.id)};
+      button.type='button';
+      button.textContent=label;
+      if(sub){
+        const note=document.createElement('small');
+        note.textContent=sub;
+        button.append(note);
+      }
+      button.onclick=()=>{input.blur();action()};
       target.append(button);
     }
-    if(!target.childElementCount) target.textContent='該当する機械がありません';
+    if(!query && !category){
+      for(const group of [...new Set(filtered.map(r=>r.category))].sort(categorySort))
+        add(group,'',()=>navigate(group));
+    }else if(!query && !model){
+      const models=new Map(filtered.map(r=>[r.code,r.name]));
+      for(const code of [...models.keys()].sort((a,b)=>a.localeCompare(b,'ja',{numeric:true})))
+        add(models.get(code),code,()=>navigate(category,code));
+    }else{
+      for(const row of filtered){
+        const item=findManagedItemLocal(row.id);
+        const detail=item?[getLocalItemLocation(item.item),getLocalItemState(item.item)].filter(Boolean).join(' ／ '):'';
+        add(row.id,model?detail:[row.name,detail].filter(Boolean).join('・'),()=>{
+          last=''; show(row.id);
+          picker.hidden=true;
+          master.setAttribute('aria-pressed','false');
+          status.textContent='続けて選ぶには「マスタから選択」を押してください。';
+        });
+      }
+    }
+    if(!filtered.length){
+      const empty=document.createElement('span');
+      empty.textContent='該当する機械がありません';
+      target.append(empty);
+    }
     target.scrollTop=0;
   }
   input.oninput=list;
@@ -82,23 +140,30 @@
     stop();
     picker.hidden=false;
     master.setAttribute('aria-pressed','true');
-    const seen=new Set();
+    const seen=new Set(), groups=new Map();
     rows=[];
-    for(const map of [simpleItemMap,individualItemMap,managedMasterItemMap,recItemMap]){
+    for(const map of [managedMasterItemMap,simpleItemMap,individualItemMap,recItemMap]){
       for(const [key,item] of map){
         const id=String(getFirstItemValue(item,['管理ID','管理番号','managedId','managementId','machineId','id']) || key).trim();
         const unique=normalizeManagedIdKey(id);
         if(!unique || seen.has(unique)) continue;
         seen.add(unique);
-        const name=getManagedDisplayName(id,item);
-        rows.push({id,name,search:normalizeLookupKey(id+' '+name)});
+        const code=String(getFirstItemValue(item,['識別文字','機種コード','machineCode','modelCode','code'])||id.split('-')[0]).trim().toUpperCase();
+        const group=getFirstItemValue(item,['大分類','majorCategory','major_category','categoryMajor']);
+        const name=getFirstItemValue(item,['表示用','表示名','機種名','品名','商品名','名称','displayName','name'])||getManagedDisplayName(id,item);
+        if(group && !groups.has(code)) groups.set(code,{category:group,name});
+        rows.push({id,code,name,category:group});
       }
+    }
+    for(const row of rows){
+      const info=groups.get(row.code);
+      row.category=row.category||info?.category||'その他';
+      row.name=info?.name||row.name||row.code;
+      row.search=normalizeLookupKey(row.id+' '+row.name+' '+row.code);
     }
     const collator=new Intl.Collator('ja',{numeric:true});
     rows.sort((a,b)=>collator.compare(a.id,b.id));
-    input.value='';
-    list();
-    status.textContent='管理番号を選択してください。';
+    navigate(category,model);
   };
   scan.onclick=async()=>{
     stop();
@@ -125,7 +190,7 @@
     }
   };
   function clear(){
-    stop(); rows=[]; picker.hidden=true; input.value='';
+    stop(); category=model=''; rows=[]; picker.hidden=true; input.value='';
     master.setAttribute('aria-pressed','false');
     cards.replaceChildren(); $('#rlList').replaceChildren();
   }
