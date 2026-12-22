@@ -13,7 +13,7 @@
     #returnLookup input{width:100%;padding:10px;font-size:16px;border:1px solid #ccd4dd;border-radius:8px}
     </style>
     <div class="app">
-    <header class="appHeader"><div class="brandTitle" id="rlTitle">返却情報検索</div><button class="restartButton" id="rlClose">STARTに戻る</button></header>
+    <header class="appHeader"><div class="brandTitle" id="rlTitle">返却情報検索</div><button class="restartButton" id="rlClose">最初に戻る</button></header>
     <div class="panel isActive">
     <div id="rlModes" class="buttonGrid singleColumn"><button class="choiceButton" id="rlScan">QR読取<span class="choiceSubText">管理QRをカメラで読み取る</span></button><button class="choiceButton" id="rlMaster">マスタから選択<span class="choiceSubText">大分類 → 機種 → 管理番号</span></button></div>
     <div id="rlStatus" class="scannerStatus" role="status"></div>
