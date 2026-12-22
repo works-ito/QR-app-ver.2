@@ -6,7 +6,7 @@
  * 軽量マスタは状態シート未登録IDの補欠としてだけ使用する。
  * 管理番号は複数選択してまとめて追加できる。
  */
-(function() {
+(function setupPicker(document, lookup) {
   const STYLE_ID = "irregularMasterPickerDevStyle";
   const ROOT_ID = "irregularMasterPickerDev";
   const MANAGED_PAGE_SIZE = 40;
@@ -140,6 +140,7 @@
   }
 
   function allChoices() {
+    if (lookup) return machineMasterChoices();
     return machineMasterChoices().concat(quantityMasterChoices());
   }
 
@@ -294,7 +295,7 @@
     if (!choices.length) {
       target.replaceChildren();
       notice("「"+category+"」の機種／品目データはまだ届いていません。");
-      renderPreviewActions(target, category);
+      if (!lookup) renderPreviewActions(target, category);
       buildItemPager("irregularMasterItemPagerTop", 0, 1, 0, 0);
       buildItemPager("irregularMasterItemPagerBottom", 0, 1, 0, 0);
       return;
@@ -474,6 +475,7 @@
         preview:Boolean(item.preview)
       };
       const button = makeChoice(row.managedId, details || (item.preview ? "UI確認用・実データではありません" : ""), function(){
+        if (lookup) return lookup(record.managedId);
         toggleManagedSelection(record, button);
       });
       button.dataset.managedId = row.managedId;
@@ -967,6 +969,30 @@
     if (checkoutBox) checkoutBox.hidden = true;
   }
 
+  // 閲覧用は専用のDOMと選択状態を持ち、登録・送信用イベントを接続しない。
+  if (lookup) {
+    document.getElementById("irregularMasterBackToCategory").onclick=renderCategories;
+    document.getElementById("irregularMasterBackToItemFromId").onclick=()=>renderItems(pickerState.category);
+    return renderCategories;
+  }
+  window.createReturnPicker = function(host, onSelect) {
+    const copy=panel().cloneNode(true);
+    copy.querySelectorAll('[data-master-step="quantity"],.irregularMasterPending,.irregularMasterQueue,#irregularMasterPickerCloseButton').forEach(el=>el.remove());
+    copy.querySelector('[data-master-step="managedId"] .irregularMasterHint').textContent='管理番号を選んでください';
+    copy.hidden=false;
+    const ids = new Map();
+    for (const node of [copy,...copy.querySelectorAll('[id]')]) {
+      ids.set(node.id,node);
+      node.id='rl-'+node.id;
+    }
+    host.replaceChildren(copy);
+    return setupPicker({
+      getElementById:id=>ids.get(id),
+      createElement:tag=>document.createElement(tag),
+      querySelectorAll:selector=>host.querySelectorAll(selector.replace('#'+ROOT_ID+' ',''))
+    },onSelect);
+  };
+
   window.resetIrregularMasterPickerSession = resetPickerSession;
 
   // 入力方法を戻す前にマスタ選択分を共通一覧へ移す。送信はしない。
@@ -1088,5 +1114,4 @@
   function init(){injectUi();watchIrregularArea()}
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",init,{once:true});
   else init();
-})();
-
+})(document, null);
