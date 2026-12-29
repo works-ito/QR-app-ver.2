@@ -145,6 +145,7 @@
   }
 
   function managedIdsForMachine(code) {
+    const simpleKeys = new Set();
     const seen = new Set();
     const rows = [];
 
@@ -165,6 +166,10 @@
         const managedId = managementIdOf(item);
         if (itemCode !== code || !managedId || seen.has(managedId)) return;
 
+        // 簡易個体の状態行と同じ番号のマスタ候補だけを除外する。
+        const key = managedId.replace(/-(\d{3})$/, "-0$1");
+        if (source.type === "master" && simpleKeys.has(key)) return;
+        if (source.type === "simple") simpleKeys.add(key);
         seen.add(managedId);
         rows.push({
           managedId:managedId,
