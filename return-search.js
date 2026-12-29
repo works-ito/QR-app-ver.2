@@ -112,14 +112,15 @@
     matches.replaceChildren();
     if(!q) return;
     const seen=new Set();
-    for(const map of [managedMasterItemMap,simpleItemMap,individualItemMap,recItemMap]){
+    for(const map of [simpleItemMap,managedMasterItemMap,individualItemMap,recItemMap]){
       for(const [key,item] of map){
         const id=String(getFirstItemValue(item,['管理ID','管理番号','managedId','managementId','machineId','id'])||key);
         const unique=normalizeManagedIdKey(id);
         if(seen.has(unique)) continue;
         seen.add(unique);
         const name=getManagedDisplayName(id,item);
-        if(!normalizeLookupKey(id+' '+name).includes(q)) continue;
+        const alias=map===simpleItemMap ? id.replace(/-0(\d{3})$/, '-$1') : '';
+        if(!normalizeLookupKey(id+' '+name).includes(q) && !normalizeLookupKey(alias).includes(q)) continue;
         const button=document.createElement('button');
         button.className='choiceButton';
         button.textContent=id+'　'+name;
