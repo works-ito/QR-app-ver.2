@@ -15,7 +15,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
       "inventory";
 
     const INVENTORY_CACHE_KEY =
-      "latest";
+      "latest-all-individual-v1";
 
     let appInitialDataLoaded = false;
     let appInitialDataLoading = false;
@@ -64,9 +64,10 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-update-notice-v1";
+    const APP_BUILD_VERSION = "2.2-all-individual-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
+    let latestAppVersionRequired = false;
     let dismissedAppVersion = "";
     let appVersionCheckInFlight = false;
     let lastAppVersionCheckAt = -Infinity;
@@ -6796,18 +6797,30 @@ function isAutomaticReloadSafe() {
   );
 }
 
-function reloadAppWithCacheBust() {
+function reloadAppWithCacheBust(requiredVersion) {
   const url = new URL(window.location.href);
+  if (requiredVersion) url.searchParams.set("requiredVersion", requiredVersion);
   url.searchParams.set("v", String(Date.now()));
   window.location.replace(url.toString());
 }
 
+function tryRequiredAppReload() {
+  if (!latestAppVersionRequired || !latestAppVersion ||
+      latestAppVersion === APP_BUILD_VERSION || !isAutomaticReloadSafe()) return false;
+  const url = new URL(window.location.href);
+  // 同じ必須版の再読込を繰り返さない。未反映の場合は更新ボタンを残す。
+  if (url.searchParams.get("requiredVersion") === latestAppVersion) return false;
+  reloadAppWithCacheBust(latestAppVersion);
+  return true;
+}
+
 function renderAppUpdateNotice() {
+  if (tryRequiredAppReload()) return;
   let notice = document.getElementById("appUpdateNotice");
   const reception = document.getElementById("receptionStep");
   const show = latestAppVersion &&
     latestAppVersion !== APP_BUILD_VERSION &&
-    latestAppVersion !== dismissedAppVersion &&
+    (latestAppVersionRequired || latestAppVersion !== dismissedAppVersion) &&
     isAutomaticReloadSafe();
 
   if (!show || !reception) {
@@ -6821,6 +6834,7 @@ function renderAppUpdateNotice() {
     notice.setAttribute("aria-label", "アプリの更新");
     notice.style.cssText = "margin:0 0 16px;padding:14px;border:1px solid #d7aa36;border-radius:10px;background:#fff7df;color:#332700;";
     const message = document.createElement("p");
+    message.id = "appUpdateNoticeMessage";
     message.setAttribute("role", "status");
     message.style.cssText = "margin:0 0 10px;font-weight:700;line-height:1.5;";
     message.textContent = "新しいバージョンがあります。アップデートしてください。";
@@ -6842,6 +6856,7 @@ function renderAppUpdateNotice() {
 
     const later = document.createElement("button");
     later.type = "button";
+    later.id = "appUpdateNoticeLater";
     later.textContent = "あとで";
     later.style.cssText = "min-width:84px;min-height:44px;border:1px solid #b5b5b5;border-radius:8px;background:#fff;color:#333;font-size:16px;";
     later.addEventListener("click", function() {
@@ -6854,6 +6869,12 @@ function renderAppUpdateNotice() {
     reception.prepend(notice);
   }
 
+  const message = document.getElementById("appUpdateNoticeMessage");
+  const later = document.getElementById("appUpdateNoticeLater");
+  if (message) message.textContent = latestAppVersionRequired
+    ? "必須アップデートがあります。今すぐ更新してください。"
+    : "新しいバージョンがあります。アップデートしてください。";
+  if (later) later.hidden = latestAppVersionRequired;
   notice.hidden = false;
 }
 
@@ -6881,10 +6902,11 @@ async function checkAppVersion() {
 
     if (latestAppVersion !== version) dismissedAppVersion = "";
     latestAppVersion = version;
+    latestAppVersionRequired = data.required === true;
     renderAppUpdateNotice();
 
     // 長時間離席後の従来の再読込は、最新版で安全な場合だけ維持する。
-    // 新版がある場合は自動更新せず、本人が更新ボタンを押すまで待つ。
+    // 通常更新は本人の操作、必須更新は安全な受付画面で一度だけ再読込。
     if (pendingAutoReload && version === APP_BUILD_VERSION && isAutomaticReloadSafe()) {
       pendingAutoReload = false;
       reloadAppWithCacheBust();
