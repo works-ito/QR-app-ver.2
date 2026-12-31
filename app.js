@@ -64,7 +64,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-all-individual-v1";
+    const APP_BUILD_VERSION = "2.2-send-result-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -2038,7 +2038,7 @@ function changePreviousSettings() {
     }
 
     function cancelLastScan() {
-      if (!scannedEntries.length) return;
+      if (wizardSendBusy || wizardSendResultUnknown || !scannedEntries.length) return;
 
       scannerBusy = true;
 
@@ -2059,6 +2059,7 @@ function changePreviousSettings() {
     }
 
     function resetAllScans() {
+      if (wizardSendBusy || wizardSendResultUnknown) return;
       const count = scannedEntries.length;
 
       if (!count) return;
@@ -2629,6 +2630,7 @@ function changePreviousSettings() {
     }
 
     function commitWizardScanRecord(record) {
+      if (wizardSendBusy || wizardSendResultUnknown) return;
       const frame =
         document.getElementById(
           "scannerFrame"
@@ -3613,6 +3615,78 @@ async function measureClientBatch_(payload, send) {
 window.addEventListener("online", scheduleClientMetrics_);
 scheduleClientMetrics_();
 
+    // 通信エラー時のみ、元の送信IDで個体機の保存結果を一度だけ照会する。
+    async function lookupUncertainIndividualBatch_(payload) {
+      const records = payload.records;
+      if (navigator.onLine === false || !Array.isArray(records) ||
+          records.length < 1 || records.length > 300 ||
+          !records.every(function(record) {
+            return record.managementType === "individual" &&
+              record.recordType === "managed" &&
+              ["出庫", "返却", "完成機", "修理中", "拠点移動"].includes(record.mode);
+          })) return null;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(function() { controller.abort(); }, 12000);
+      try {
+        setWizardSendStatus("通信エラー：保存結果を確認中…", "isSending");
+        const response = await fetch(GAS_URL, {
+          method:"POST",
+          headers:{"Content-Type":"text/plain"},
+          signal:controller.signal,
+          body:JSON.stringify({
+            action:"verifyIndividualBatchSaved",
+            sendId:payload.sendId,
+            records:records.map(function(record) {
+              return {qr:record.qr, mode:record.mode,
+                managementType:record.managementType, recordType:record.recordType};
+            })
+          })
+        });
+        if (!response.ok) return null;
+        const result = await response.json();
+        if (!result || result.ok !== true || result.sendId !== payload.sendId ||
+            result.savedCount !== records.length ||
+            !Array.isArray(result.savedRecords) || result.savedRecords.length !== records.length ||
+            !Number.isInteger(result.cancelledCount)) return null;
+
+        // 件数だけでなく、元の番号・作業・ログID・取消区分を端末でも照合。
+        // 3桁／4桁の追加補正はしない。
+        const normalize = value => String(value || "").trim().toUpperCase();
+        const remaining = result.savedRecords.slice();
+        const logIds = new Set();
+        let cancelledCount = 0;
+        for (const record of records) {
+          const index = remaining.findIndex(row => row &&
+            row.sheet === "個体機管理ログ" &&
+            normalize(row.managementId) === normalize(record.qr) &&
+            String(row.mode || "").trim() === String(record.mode || "").trim());
+          if (index < 0) return null;
+          const row = remaining.splice(index, 1)[0];
+          const logId = String(row.logId || "").trim();
+          if (!logId || logIds.has(logId) ||
+              (row.cancelType !== "" && row.cancelType !== "取消済")) return null;
+          logIds.add(logId);
+          if (row.cancelType === "取消済") cancelledCount++;
+        }
+        if (cancelledCount !== result.cancelledCount) return null;
+        if (result.savedConfirmed === true && result.status === "INDIVIDUAL_SAVED_MATCH" &&
+            cancelledCount === 0) return {status:"saved", count:records.length};
+        if (result.savedConfirmed === false && result.status === "INDIVIDUAL_CANCELLED" &&
+            cancelledCount === records.length) return {status:"cancelled", count:records.length};
+        if (result.savedConfirmed === false && result.status === "INDIVIDUAL_PARTIALLY_CANCELLED" &&
+            cancelledCount > 0 && cancelledCount < records.length) {
+          return {status:"partialCancelled", count:records.length, cancelledCount:cancelledCount};
+        }
+        return null;
+      } catch (_) {
+        // 照会自体が不明なら、元の送信は再試行しない。
+        return null;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
     function sendBatchRecords(records, options) {
       const batchId = createBatchId();
       lastPendingSendId = batchId;
@@ -3673,14 +3747,23 @@ scheduleClientMetrics_();
           throw unknownError;
         }
 
-        /*
-         * GASが明示した失敗JSONは一部失敗処理へ渡す。
-         * HTTP異常なのに成功JSONという矛盾だけは結果不明とする。
-         */
-        if (!response.ok && result.ok !== false) {
-          const unknownError = new Error(
-            "HTTP " + response.status + "：送信結果を確定できませんでした"
-          );
+        // 明示的なレコード別結果だけを確定とする。
+        // 不完全な応答は、保存後に応答が途切れた可能性がある。
+        const resultItems = Array.isArray(result.results) ? result.results : null;
+        const indexes = new Set();
+        const validItems = resultItems && resultItems.length === recordsWithIds.length &&
+          resultItems.every(function(item) {
+            if (!item || typeof item.ok !== "boolean" || !Number.isInteger(item.index) ||
+                item.index < 0 || item.index >= recordsWithIds.length || indexes.has(item.index)) return false;
+            indexes.add(item.index);
+            return true;
+          });
+        const successCount = validItems ? resultItems.filter(item => item.ok).length : -1;
+        if (!response.ok || !validItems || result.successCount !== successCount ||
+            result.failedCount !== recordsWithIds.length - successCount ||
+            result.ok !== (successCount === recordsWithIds.length) ||
+            (result.sendId && result.sendId !== batchId)) {
+          const unknownError = new Error("送信結果の明細を確定できませんでした");
           unknownError.sendId = batchId;
           throw unknownError;
         }
@@ -3696,7 +3779,13 @@ scheduleClientMetrics_();
       }).catch(function(error) {
         queueBatchErrors_(payload, null, error);
         throw error;
-      }));
+      })).catch(async function(error) {
+        // 計測・通信エラー履歴は元の通信結果のまま。照会は別の読み取り。
+        const unknown = new Error(String(error && error.message || error));
+        unknown.sendId = batchId;
+        unknown.lookupResult = await lookupUncertainIndividualBatch_(payload);
+        throw unknown;
+      });
     }
 
     function setWizardSendStatus(message, state) {
@@ -4527,7 +4616,7 @@ scheduleClientMetrics_();
           ? options
           : {};
 
-      if (wizardSendBusy) return false;
+      if (wizardSendBusy || wizardSendResultUnknown) return false;
 
       const records =
         getWizardPreparedBatchRecords();
@@ -4594,6 +4683,7 @@ scheduleClientMetrics_();
 
       button.disabled = true;
       startWizardSendLoading();
+      let blockedButtonLabel = "送信結果不明（スプシ確認）";
 
       try {
         const sentAt = new Date().toISOString();
@@ -4743,24 +4833,41 @@ scheduleClientMetrics_();
           lastPendingSendId ||
           "不明";
 
+        // 照会は保存結果の表示に限定する。成功応答を捏造せず、
+        // 再送・状態書換え・写真保存・取消ボタンの復元は行わない。
         wizardSendResultUnknown = true;
-
+        const lookup = error.lookupResult;
+        let message = "送信結果不明\n" +
+          "スプレッドシートを確認してください。同じ内容をすぐに再送信しないでください。";
+        let state = "isError";
+        if (lookup && lookup.status === "saved") {
+          message = "登録済みを確認しました ✔\n" + lookup.count + "件。再送は不要です。";
+          if (wizardState.mode === "出庫" || wizardState.mode === "返却") {
+            message += "\n伝票写真が必要な場合は管理者に送信IDを伝えてください。";
+          }
+          state = "isSuccess";
+          blockedButtonLabel = "登録済み（再送不要）";
+        } else if (lookup && lookup.status === "cancelled") {
+          message = "全件取消済みを確認しました\n" + lookup.count + "件。再送しないでください。";
+          blockedButtonLabel = "取消済み（再送しない）";
+        } else if (lookup && lookup.status === "partialCancelled") {
+          message = "一部取消済みを確認しました\n" +
+            lookup.cancelledCount + " / " + lookup.count +
+            "件が取消済みです。スプレッドシートを確認し、再送しないでください。";
+          blockedButtonLabel = "一部取消済み（スプシ確認）";
+        }
         setWizardSendStatus(
-          "送信結果不明\n" +
-          "スプレッドシートを確認してください。" +
-          "同じ内容をすぐに再送信しないでください。\n\n" +
-          "送信ID：" + sendId +
-          "\n\n確認後は「最初から」で再開してください。",
-          "isError"
+          message + "\n\n送信ID：" + sendId +
+          "\n\n確認後は「最初から」で戻り、「更新」で最新データを取得してください。",
+          state
         );
-
         scannerBusy = false;
       } finally {
         stopAnimatedDots("wizardSendStatus");
         wizardSendBusy = false;
         button.disabled = wizardSendResultUnknown;
         button.innerText = wizardSendResultUnknown
-          ? "送信結果不明（スプシ確認）"
+          ? blockedButtonLabel
           : (
               wizardState.mode === "返却"
                 ? "返却内容を確認"
@@ -4772,7 +4879,7 @@ scheduleClientMetrics_();
     }
 
     async function handleReadOnlyDecoded(text) {
-      if (scannerBusy) return;
+      if (scannerBusy || wizardSendBusy || wizardSendResultUnknown) return;
 
       scannerBusy = true;
 
@@ -6350,6 +6457,7 @@ scheduleClientMetrics_();
     }
 
    function goBackFromCurrentStep() {
+     if (wizardSendBusy || wizardSendResultUnknown) return;
      if (wizardPostSendBusy || (wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted && !wizardPendingPhotoSave.saveConfirmed)) return;
   const currentStep =
     wizardState.currentStep;
@@ -6606,6 +6714,7 @@ document
   .addEventListener(
     "click",
     function() {
+      if (wizardSendBusy) return;
       if (wizardPostSendBusy || (wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted && !wizardPendingPhotoSave.saveConfirmed)) return;
       if (
         wizardState.currentStep ===
