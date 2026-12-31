@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-safe-refresh-v1";
+    const APP_BUILD_VERSION = "2.2-batch-uuid-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -2797,11 +2797,31 @@ function changePreviousSettings() {
     }
 
     function createBatchId() {
-      return "BATCH-" + new Date()
+      const prefix = "BATCH-" + new Date()
         .toISOString()
         .replace(/[-:.TZ]/g, "")
-        .slice(0, 14) + "-" +
-        Math.floor(Math.random() * 1000);
+        .slice(0, 14) + "-";
+
+      // 新規まとめ送信のみUUID化。既存の日時プレフィックスと送信経路を維持。
+      const secureRandom = globalThis.crypto;
+      if (secureRandom) {
+        if (typeof secureRandom.randomUUID === "function") {
+          try { return prefix + secureRandom.randomUUID(); } catch (error) {}
+        }
+        if (typeof secureRandom.getRandomValues === "function") {
+          try {
+            const bytes = secureRandom.getRandomValues(new Uint8Array(16));
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+            return prefix + hex.slice(0,8) + "-" + hex.slice(8,12) + "-" +
+              hex.slice(12,16) + "-" + hex.slice(16,20) + "-" + hex.slice(20);
+          } catch (error) {}
+        }
+      }
+
+      // 暗号乱数が利用できない旧ブラウザーでも既存動作を維持する。
+      return prefix + Math.floor(Math.random() * 1000);
     }
 
     function buildBatchRecordData(record) {
