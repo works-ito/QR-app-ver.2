@@ -22,6 +22,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let appInitialDataError = "";
     let currentStateDataLoaded = false;
     let currentStateDataLoading = false;
+    let inventoryMutationEpoch = 0;
 
     let individualItems = [];
     let simpleItems = [];
@@ -64,7 +65,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-send-result-v1";
+    const APP_BUILD_VERSION = "2.2-startup-sync-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -1444,6 +1445,7 @@ function changePreviousSettings() {
       }).join("\n");
       if (!confirm("次の検品結果を送信します。\n\n" + summary)) return;
 
+      inventoryMutationEpoch++;
       quantityInspectionBusy = true;
       renderCancelSendButton();
       renderQuantityInspectionRows();
@@ -3280,6 +3282,7 @@ function changePreviousSettings() {
         "取り消しますか？"
       )) return;
 
+      inventoryMutationEpoch++;
       wizardSendBusy = true;
       scannerBusy = true;
       renderCancelSendButton();
@@ -4674,6 +4677,7 @@ scheduleClientMetrics_();
         sendOptions.onAccepted();
       }
 
+      inventoryMutationEpoch++;
       wizardSendBusy = true;
       scannerBusy = true;
 
@@ -6040,7 +6044,51 @@ scheduleClientMetrics_();
       return sourceItems;
     }
 
-    async function loadCurrentStateData() {
+    // 起動中の2応答を、受信順や fetchedAt ではなく全IDの実値で照合。
+    // 取得時刻は応答生成時のため、状態を読んだ順序の保証には使わない。
+    function startupStateSnapshot_(result, light) {
+      if (!result || !result.counts) return null;
+      const makeMap = function(items, count) {
+        if (!Array.isArray(items) || count !== items.length) return null;
+        const map = new Map();
+        const normalizedIds = new Set();
+        for (const item of items) {
+          if (light ? !Array.isArray(item) || item.length !== 3 :
+              !item || typeof item !== "object" || Array.isArray(item)) return null;
+          const id = light ? String(item[0] || "").trim() :
+            getFirstItemValue(item, ["管理ID", "管理ＩＤ", "管理番号"]);
+          const normalizedId = normalizeManagedIdKey(id);
+          if (!id || !normalizedId || map.has(id) || normalizedIds.has(normalizedId)) return null;
+          normalizedIds.add(normalizedId);
+          if (!light &&
+              (!["現在状態", "状態"].some(key => Object.prototype.hasOwnProperty.call(item, key)) ||
+               !["現在拠点", "拠点"].some(key => Object.prototype.hasOwnProperty.call(item, key)))) return null;
+          const state = light ? String(item[1] || "").trim() :
+            getFirstItemValue(item, ["現在状態", "状態"]);
+          const location = light ? String(item[2] || "").trim() :
+            getFirstItemValue(item, ["現在拠点", "拠点"]);
+          map.set(id, JSON.stringify([state, location]));
+        }
+        return map;
+      };
+      const individual = makeMap(light ? result.individualStates : result.individualItems,
+        result.counts.individual);
+      const simple = makeMap(light ? result.simpleStates : result.simpleItems,
+        result.counts.simple);
+      return individual && individual.size && simple ? [individual, simple] : null;
+    }
+
+    function startupStateSnapshotsEqual_(a, b) {
+      return Boolean(a && b && a.every(function(map, index) {
+        const other = b[index];
+        return map.size === other.size &&
+          Array.from(map).every(function(entry) {
+            return other.get(entry[0]) === entry[1];
+          });
+      }));
+    }
+
+    async function loadCurrentStateData(startupComparison) {
       if (currentStateDataLoading) {
         return false;
       }
@@ -6087,6 +6135,10 @@ scheduleClientMetrics_();
             result.message ||
             "現在状態データを取得できませんでした"
           );
+        }
+
+        if (startupComparison) {
+          startupComparison.light = startupStateSnapshot_(result, true);
         }
 
         individualItems =
@@ -6138,7 +6190,8 @@ scheduleClientMetrics_();
     }
 
     async function loadAppInitialData(
-      showLoading
+      showLoading,
+      startupComparison
     ) {
       if (appInitialDataLoading) {
         return false;
@@ -6201,6 +6254,10 @@ scheduleClientMetrics_();
             result.message ||
             "初期データを取得できませんでした"
           );
+        }
+
+        if (startupComparison) {
+          startupComparison.full = startupStateSnapshot_(result, false);
         }
 
         individualItems = Array.isArray(
@@ -6334,14 +6391,17 @@ scheduleClientMetrics_();
          *
          * ① 現在状態が先に完了した時点で受付を開始可能にする。
          * ② 全体同期はバックグラウンドで継続する。
-         * ③ ①と②の両方が終わった後、現在状態だけを再取得し、
-         *    全体同期完了時の状態上書きを防いで最終状態を最新化する。
+         * ③ 全ID・状態・拠点が一致し、途中で送信操作もなければ終了。
+         *    不一致・取得失敗・送信操作時は従来どおり再取得する。
          */
+        const startupComparison = {light:null, full:null};
+        const startedMutationEpoch = inventoryMutationEpoch;
+        const startedDuringMutation = wizardSendBusy || quantityInspectionBusy;
         const currentStatePromise =
-          loadCurrentStateData();
+          loadCurrentStateData(startupComparison);
 
         const fullDataPromise =
-          loadAppInitialData(false);
+          loadAppInitialData(false, startupComparison);
 
         const currentStateReady =
           await currentStatePromise;
@@ -6370,6 +6430,14 @@ scheduleClientMetrics_();
             await currentStatePromise;
 
             if (!fullDataReady) {
+              return;
+            }
+
+            if (currentStateReady &&
+                !startedDuringMutation &&
+                startedMutationEpoch === inventoryMutationEpoch &&
+                !wizardSendBusy && !quantityInspectionBusy &&
+                startupStateSnapshotsEqual_(startupComparison.light, startupComparison.full)) {
               return;
             }
 
