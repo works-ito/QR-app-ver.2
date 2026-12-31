@@ -23,6 +23,11 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let currentStateDataLoaded = false;
     let currentStateDataLoading = false;
     let inventoryMutationEpoch = 0;
+    let inventoryFullReadInFlight = null;
+    let inventoryBackgroundRefreshSerial = 0;
+    const pendingInventoryStateOverlays = new Map();
+    let latestMergeableStateBatch = null;
+    let mergedBackgroundReadEpoch = -1;
 
     let individualItems = [];
     let simpleItems = [];
@@ -65,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-startup-sync-v1";
+    const APP_BUILD_VERSION = "2.2-safe-refresh-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -1487,6 +1492,9 @@ function changePreviousSettings() {
           throw new Error(result.message || result.error || "検品結果の送信に失敗しました");
         }
 
+        const inspectionOverlappedRead =
+          appInitialDataLoading || currentStateDataLoading || pendingInventoryRefresh;
+        inventoryMutationEpoch++;
         quantityInspectionBalances = Array.isArray(result.quantityInspectionBalances)
           ? result.quantityInspectionBalances
           : quantityInspectionBalances;
@@ -1505,6 +1513,7 @@ function changePreviousSettings() {
         prepareQuantityInspectionArea();
         status.className = "wizardSendStatus isVisible isSuccess";
         status.innerText = "検品結果を送信しました ✔";
+        if (inspectionOverlappedRead) void refreshInventoryInBackground();
       } catch (error) {
         stopAnimatedDots("quantityInspectionStatus");
         status.className = "wizardSendStatus isVisible isError";
@@ -3073,9 +3082,12 @@ function changePreviousSettings() {
 
     function captureLocalState(record) {
       if (!record || record.recordType === "quantity") return null;
-      const item = getLocalManagedItem(record.qr, record.managementType);
+      // スキャン元はqrText、送信用形式はqr。どちらも同一の管理番号を取得する。
+      const qr = String(record.qr || record.qrText || "").trim();
+      if (!qr) return null;
+      const item = getLocalManagedItem(qr, record.managementType);
       return {
-        qr:record.qr,
+        qr:qr,
         managementType:record.managementType,
         previousState:getLocalItemState(item),
         previousLocation:getLocalItemLocation(item),
@@ -3250,19 +3262,142 @@ function changePreviousSettings() {
       renderCancelSendButton();
     }
 
-    async function refreshInventoryInBackground(successfulRecords) {
-      try {
-        await loadAppInitialData(false);
-        (Array.isArray(successfulRecords) ? successfulRecords : [])
-          .forEach(applySuccessfulLocalState);
-        if (
-          Array.isArray(successfulRecords) &&
-          successfulRecords.length
-        ) {
-          await saveInventoryCache();
+    // 受信途中の古い在庫読取りが新しい操作を上書きしないようにする。
+    // 送信そのものは待たせず、再取得要求だけを直列化する。
+    function inventoryOverlayKey_(operation) {
+      if (!operation || operation.recordType === "quantity") return "";
+      const id = normalizeManagedIdKey(operation.qr);
+      return id ? String(operation.managementType || "individual") + "|" + id : "";
+    }
+
+    function queueInventoryStateOverlays_(records) {
+      for (const record of Array.isArray(records) ? records : []) {
+        const key = inventoryOverlayKey_(record);
+        if (!key) continue;
+        // 出庫取消等、端末で確実な次状態を作れない処理は最新のサーバー状態を使う。
+        if (!getNextLocalState(record.mode) &&
+            !(record.mode === "拠点移動" && record.location)) {
+          pendingInventoryStateOverlays.delete(key);
+          continue;
         }
+        const entry = pendingInventoryStateOverlays.get(key) || {};
+        if (getNextLocalState(record.mode)) entry.stateRecord = Object.assign({}, record);
+        if (record.mode === "拠点移動" && record.location) entry.locationRecord = Object.assign({}, record);
+        entry.at = Date.now();
+        pendingInventoryStateOverlays.set(key, entry);
+      }
+    }
+
+    function discardInventoryStateOverlays_(snapshots) {
+      for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+        pendingInventoryStateOverlays.delete(inventoryOverlayKey_(snapshot));
+      }
+    }
+
+    function applyPendingInventoryStateOverlays_() {
+      const now = Date.now();
+      for (const [key, item] of pendingInventoryStateOverlays) {
+        // 取得失敗や長時間の中断で以前の状態を再適用しない。
+        if (now - item.at > 60000 || now < item.at) {
+          pendingInventoryStateOverlays.delete(key);
+          continue;
+        }
+        if (item.stateRecord) applySuccessfulLocalState(item.stateRecord);
+        if (item.locationRecord) applySuccessfulLocalState(item.locationRecord);
+      }
+    }
+
+    // 追加通信なしで合成するのは、同一拠点の個体・完成機/修理中・全件成功の
+    // 1バッチだけ。新規ID、REC、数量、出庫/返却、取消は従来どおり取得し直す。
+    function rememberMergeableStateBatch_(startedEpoch, records, snapshots, allSucceeded) {
+      latestMergeableStateBatch = null;
+      if (!allSucceeded || !records.length || records.length !== snapshots.length) return;
+      const entries = new Map();
+      for (let i = 0; i < records.length; i++) {
+        const record = records[i], snap = snapshots[i];
+        if (!snap || record.recordType === "quantity" || record.managementType !== "individual" ||
+            !["完成機","修理中"].includes(record.mode) ||
+            /^rec/i.test(String(record.qr || ""))) return;
+        const id = String(record.qr || "").trim();
+        const key = inventoryOverlayKey_(record);
+        const oldState = String(snap.previousState || "").trim();
+        const oldLocation = String(snap.previousLocation || "").trim();
+        // 拠点が違う/不明、送信前状態なし、正確なIDが確認できない機械は再取得。
+        if (!id || !key || entries.has(key) || !oldState || !oldLocation ||
+            oldLocation !== String(record.location || "").trim() ||
+            String(snap.qr || "").trim() !== id ||
+            snap.managementType !== "individual") return;
+        entries.set(key, {id, oldState, oldLocation, mode:record.mode});
+      }
+      latestMergeableStateBatch = {startedEpoch, endEpoch:inventoryMutationEpoch, entries, at:Date.now()};
+    }
+
+    function mergeableBackgroundResponse_(readEpoch, result) {
+      const batch = latestMergeableStateBatch;
+      if (!batch || batch.endEpoch !== inventoryMutationEpoch ||
+          ![batch.startedEpoch - 1, batch.startedEpoch].includes(readEpoch) ||
+          Date.now()-batch.at > 60000 || Date.now()<batch.at ||
+          !Array.isArray(result.individualItems) ||
+          !Array.isArray(result.shipmentDestinationItems)) return false;
+      const items = new Map();
+      const duplicates = new Set();
+      for (const item of result.individualItems) {
+        const id = getFirstItemValue(item, ["管理ID","管理ＩＤ","管理番号"]);
+        const key = normalizeManagedIdKey(id);
+        if (items.has(key)) duplicates.add(key);
+        items.set(key, item);
+      }
+      for (const [key, entry] of batch.entries) {
+        const normalized = normalizeManagedIdKey(entry.id);
+        const item = items.get(normalized), overlay = pendingInventoryStateOverlays.get(key);
+        if (!item || duplicates.has(normalized) || !overlay || !overlay.stateRecord ||
+            overlay.stateRecord.mode !== entry.mode ||
+            getFirstItemValue(item, ["管理ID","管理ＩＤ","管理番号"]) !== entry.id ||
+            getLocalItemLocation(item) !== entry.oldLocation) return false;
+        const state = getLocalItemState(item);
+        // 見知らぬ状態（別端末で変わった可能性）を上書きせず再取得する。
+        const expected = entry.mode === "完成機" ? ["完成機","在庫あり"] : ["修理中"];
+        if (state !== entry.oldState && !expected.includes(state)) return false;
+      }
+      // 完成機/修理中になったIDだけ古い未点検/出庫先情報を表示対象から除外。
+      const ids = new Set(Array.from(batch.entries.values(), entry => normalizeManagedIdKey(entry.id)));
+      result.shipmentDestinationItems = result.shipmentDestinationItems.filter(item =>
+        !ids.has(normalizeManagedIdKey(item.managementId)));
+      return true;
+    }
+
+    async function refreshInventoryInBackground(successfulRecords) {
+      queueInventoryStateOverlays_(successfulRecords);
+      const serial = ++inventoryBackgroundRefreshSerial;
+      const epoch = inventoryMutationEpoch;
+      try {
+        // 起動・検索などの全体取得が実行中なら完了を待つ。
+        // 待機中に新しい送信が完了した場合、最新の要求だけが再取得する。
+        while (inventoryFullReadInFlight) {
+          await inventoryFullReadInFlight;
+          if (serial !== inventoryBackgroundRefreshSerial ||
+              epoch !== inventoryMutationEpoch) return false;
+        }
+        if (serial !== inventoryBackgroundRefreshSerial ||
+            epoch !== inventoryMutationEpoch) return false;
+        if (mergedBackgroundReadEpoch === epoch) {
+          mergedBackgroundReadEpoch = -1;
+          pendingInventoryStateOverlays.clear();
+          return true;
+        }
+        const refreshed = await loadAppInitialData(false, null, true);
+        if (serial === inventoryBackgroundRefreshSerial &&
+            epoch === inventoryMutationEpoch) {
+          pendingInventoryStateOverlays.clear();
+        }
+        return refreshed;
       } catch (error) {
+        if (serial === inventoryBackgroundRefreshSerial &&
+            epoch === inventoryMutationEpoch) {
+          pendingInventoryStateOverlays.clear();
+        }
         console.warn("バックグラウンド状態更新失敗", error);
+        return false;
       }
     }
 
@@ -3329,6 +3464,8 @@ function changePreviousSettings() {
           throw error;
         }
 
+        inventoryMutationEpoch++;
+        discardInventoryStateOverlays_(lastSuccessfulSend.snapshots || []);
         (lastSuccessfulSend.snapshots || []).forEach(restoreLocalState);
         clearRecentSuccessfulWorkRecords(
           lastSuccessfulSend.recentWorkKeys || []
@@ -3358,7 +3495,7 @@ function changePreviousSettings() {
         clearLastSuccessfulSend();
 
         if (wizardState.mode === "検品") {
-          const refreshed = await loadAppInitialData(false);
+          const refreshed = await refreshInventoryInBackground();
           prepareQuantityInspectionArea();
           setCancelSendStatus(
             cancelMessage +
@@ -3380,6 +3517,8 @@ function changePreviousSettings() {
           }
         }
       } catch (error) {
+        inventoryMutationEpoch++;
+        discardInventoryStateOverlays_(lastSuccessfulSend?.snapshots || []);
         const sendId = String(lastSuccessfulSend?.sendId || "");
         const message = error.cancelResultKnown
           ? "取消失敗\n" + (error.message || String(error))
@@ -4321,6 +4460,7 @@ scheduleClientMetrics_();
           throw new Error(result && result.message ? result.message : "写真の保存結果を確認できませんでした");
         }
         pending.saveConfirmed = true;
+        if (photoInfo.photoType === "irregular") inventoryMutationEpoch++;
         stopAnimatedDots("wizardPhotoTitleCandidate");
         document.getElementById("wizardPhotoTitleCandidate").innerText = "写真保存完了 ✔";
         await finishWizardSavedPhoto(pending);
@@ -4677,7 +4817,7 @@ scheduleClientMetrics_();
         sendOptions.onAccepted();
       }
 
-      inventoryMutationEpoch++;
+      const mutationStartedEpoch = ++inventoryMutationEpoch;
       wizardSendBusy = true;
       scannerBusy = true;
 
@@ -4737,6 +4877,7 @@ scheduleClientMetrics_();
           result,
           sourceEntries.length
         );
+        if (successfulIndexes.length) inventoryMutationEpoch++;
         const successfulSet = new Set(successfulIndexes);
         const successfulRecords = successfulIndexes
           .map(function(index) { return sendRecords[index]; })
@@ -4759,6 +4900,9 @@ scheduleClientMetrics_();
         successfulIndexes.forEach(function(index) {
           applySuccessfulLocalState(sendRecords[index]);
         });
+        queueInventoryStateOverlays_(successfulRecords);
+        rememberMergeableStateBatch_(mutationStartedEpoch, successfulRecords, snapshots,
+          result.ok === true && failedCount === 0 && successfulIndexes.length === sendRecords.length);
 
         if (successfulIndexes.length > 0) {
   await saveInventoryCache();
@@ -4840,6 +4984,8 @@ scheduleClientMetrics_();
         // 照会は保存結果の表示に限定する。成功応答を捏造せず、
         // 再送・状態書換え・写真保存・取消ボタンの復元は行わない。
         wizardSendResultUnknown = true;
+        inventoryMutationEpoch++;
+        pendingInventoryStateOverlays.clear();
         const lookup = error.lookupResult;
         let message = "送信結果不明\n" +
           "スプレッドシートを確認してください。同じ内容をすぐに再送信しないでください。";
@@ -6094,6 +6240,7 @@ scheduleClientMetrics_();
       }
 
       currentStateDataLoading = true;
+      const readEpoch = inventoryMutationEpoch;
 
       try {
         let response = null;
@@ -6137,6 +6284,10 @@ scheduleClientMetrics_();
           );
         }
 
+        if (readEpoch !== inventoryMutationEpoch) {
+          pendingInventoryRefresh = true;
+          return false;
+        }
         if (startupComparison) {
           startupComparison.light = startupStateSnapshot_(result, true);
         }
@@ -6154,6 +6305,7 @@ scheduleClientMetrics_();
           );
 
         buildAppInitialDataMaps();
+        applyPendingInventoryStateOverlays_();
         currentStateDataLoaded = true;
         renderCancelSendButton();
 
@@ -6189,15 +6341,28 @@ scheduleClientMetrics_();
       }
     }
 
-    async function loadAppInitialData(
+    function loadAppInitialData(showLoading, startupComparison, backgroundOnly) {
+      if (inventoryFullReadInFlight) return Promise.resolve(false);
+      const read = loadAppInitialDataOnce_(showLoading, startupComparison, backgroundOnly);
+      inventoryFullReadInFlight = read;
+      const clear = function() {
+        if (inventoryFullReadInFlight === read) inventoryFullReadInFlight = null;
+      };
+      read.then(clear, clear);
+      return read;
+    }
+
+    async function loadAppInitialDataOnce_(
       showLoading,
-      startupComparison
+      startupComparison,
+      backgroundOnly
     ) {
       if (appInitialDataLoading) {
         return false;
       }
 
       appInitialDataLoading = true;
+      const readEpoch = inventoryMutationEpoch;
       appInitialDataError = "";
 
       if (showLoading) {
@@ -6256,6 +6421,13 @@ scheduleClientMetrics_();
           );
         }
 
+        const merged = readEpoch !== inventoryMutationEpoch &&
+          backgroundOnly === true && mergeableBackgroundResponse_(readEpoch, result);
+        if (readEpoch !== inventoryMutationEpoch && !merged) {
+          pendingInventoryRefresh = true;
+          return false;
+        }
+        const acceptedEpoch = inventoryMutationEpoch;
         if (startupComparison) {
           startupComparison.full = startupStateSnapshot_(result, false);
         }
@@ -6334,6 +6506,7 @@ scheduleClientMetrics_();
         }
 
         buildAppInitialDataMaps();
+        applyPendingInventoryStateOverlays_();
         appInitialDataLoaded = true;
         currentStateDataLoaded = true;
         renderCancelSendButton();
@@ -6341,6 +6514,11 @@ scheduleClientMetrics_();
         const cache =
           await saveInventoryCache();
 
+        if (acceptedEpoch !== inventoryMutationEpoch) {
+          pendingInventoryRefresh = true;
+          return false;
+        }
+        if (merged) mergedBackgroundReadEpoch = acceptedEpoch;
         emitInventoryDataStatusEvent(
           "ready",
           {updatedAt:cache.updatedAt}
@@ -6429,7 +6607,7 @@ scheduleClientMetrics_();
              */
             await currentStatePromise;
 
-            if (!fullDataReady) {
+            if (!fullDataReady || startedMutationEpoch !== inventoryMutationEpoch) {
               return;
             }
 
