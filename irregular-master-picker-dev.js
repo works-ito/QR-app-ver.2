@@ -1041,19 +1041,10 @@
         "irregularMasterBatchSend"
       );
 
-    let sendingTimer = null;
-
+    // 進行表示は共通の中央オーバーレイだけ。ここでは連打防止のみ。
     if (button) {
       button.disabled = true;
-      let dots = 0;
-      const updateSendingText = function() {
-        button.textContent =
-          "送信中" + ".".repeat(dots);
-        dots = (dots + 1) % 4;
-      };
-      updateSendingText();
-      sendingTimer =
-        setInterval(updateSendingText, 400);
+      button.textContent = "まとめて送信";
     }
 
     try {
@@ -1077,9 +1068,6 @@
           : String(error))
       );
     } finally {
-      if (sendingTimer) {
-        clearInterval(sendingTimer);
-      }
       if (button) {
         button.disabled = false;
         button.textContent = "まとめて送信";
