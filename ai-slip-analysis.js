@@ -46,12 +46,9 @@
       return canvas.toDataURL("image/jpeg", quality);
     };
 
-  window.analyzeWizardSlipPhoto =
-    async function(file, photoType) {
-      startAnimatedDots(
-        "wizardPhotoPreview",
-        "伝票情報を確認しています"
-      );
+  // Pure request: background responses cannot modify another session or the UI.
+  window.requestWizardSlipPhoto =
+    async function(file, photoType, controller = new AbortController(), onRequestStarted) {
 
       const profile = {
         label:"全体1回",
@@ -67,10 +64,10 @@
             profile
           );
 
-        const controller = new AbortController();
+        if (controller.signal.aborted) return null;
         const timeout = setTimeout(function() { controller.abort(); }, 30000);
         try {
-          const response = await fetch(GAS_URL, {
+          const responsePromise = fetch(GAS_URL, {
             method:"POST", headers:{"Content-Type":"text/plain"},
             signal:controller.signal,
             body:JSON.stringify({
@@ -79,6 +76,8 @@
               analysisRegion:profile.label
             })
           });
+          if (typeof onRequestStarted === "function") onRequestStarted();
+          const response = await responsePromise;
           const text = await response.text();
           let result;
           try { result = JSON.parse(text); } catch (parseError) {
@@ -90,27 +89,34 @@
           const customerName = sanitizeWizardPhotoTitlePart(result.customerName);
           const siteName = sanitizeWizardPhotoTitlePart(result.siteName);
           if (!customerName && !siteName) throw new Error("顧客名・現場名を判定できませんでした");
-          wizardCurrentSlipInfo = {
+          if (controller.signal.aborted) return null;
+          return {
             customerName:customerName, siteName:siteName, originalSiteName:siteName,
             acquisitionMethod:result.acquisitionMethod || "ai_ocr", siteNameEdited:false,
             confirmedTitle:buildWizardPhotoTitle(customerName, siteName),
             acquiredAt:new Date().toISOString(), analysisRegion:profile.label,
             analysisModel:result.analysisModel || "", geminiFetchMs:Number(result.geminiFetchMs || 0)
           };
-          return wizardCurrentSlipInfo;
         } finally {
           clearTimeout(timeout);
         }
 
       } catch (error) {
-        console.warn(
+        if (!controller.signal.aborted) console.warn(
           "伝票情報取得失敗（AI解析）",
           error
         );
-
-        wizardCurrentSlipInfo = null;
         return null;
+      }
+    };
 
+  // Retain the original entry point for clients still using the previous app.js.
+  window.analyzeWizardSlipPhoto =
+    async function(file, photoType) {
+      startAnimatedDots("wizardPhotoPreview", "伝票情報を確認しています");
+      try {
+        wizardCurrentSlipInfo = await window.requestWizardSlipPhoto(file, photoType);
+        return wizardCurrentSlipInfo;
       } finally {
         stopAnimatedDots("wizardPhotoPreview");
       }
