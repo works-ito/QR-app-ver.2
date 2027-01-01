@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-photo-lookup-v1";
+    const APP_BUILD_VERSION = "2.2-write-timeout-ui-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -82,6 +82,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let pendingInventoryRefresh = false;
     let lastInventoryRefreshAt = 0;
     const animatedDotsTimers = new Map();
+    let activeProcessingStatus = null;
     let wizardPostSendContext = null;
     let wizardSelectedPhotos = [];
     let wizardCurrentSlipInfo = null;
@@ -97,51 +98,102 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let quantityInspectionBusy = false;
 
     function stopAnimatedDots(elementId) {
-      const timer = animatedDotsTimers.get(
-        elementId
-      );
-
-      if (timer) {
+      const timer = animatedDotsTimers.get(elementId);
+      if (timer !== undefined) {
         clearInterval(timer);
         animatedDotsTimers.delete(elementId);
       }
-
-      const element =
-        document.getElementById(elementId);
-
+      const previous = activeProcessingStatus && activeProcessingStatus.id === elementId
+        ? activeProcessingStatus : null;
+      if (previous) {
+        activeProcessingStatus = null;
+        if (previous.central) hideProcessingOverlay_();
+      }
+      const element = document.getElementById(elementId);
       if (element) {
-        element.classList.remove("isProcessing");
+        element.classList.remove("isProcessing", "isProcessingSource");
+        element.removeAttribute("data-processing-elapsed");
+        // 先に確定結果が描画された場合は消さず、処理中の古い文言だけ消す。
+        if (previous && element.innerText === previous.message) {
+          element.innerText = "";
+          if (element.classList.contains("wizardSendStatus")) {
+            element.classList.remove("isVisible", "isSending");
+          }
+        }
       }
     }
 
-    function startAnimatedDots(
-      elementId,
-      baseMessage
-    ) {
-      stopAnimatedDots(elementId);
+    let processingCompletionTimer = null;
 
-      const element =
-        document.getElementById(elementId);
+    function hideProcessingOverlay_() {
+      const overlay = document.getElementById("qrProcessingOverlay");
+      if (!overlay) return;
+      if (processingCompletionTimer !== null) {
+        clearTimeout(processingCompletionTimer);
+        processingCompletionTimer = null;
+      }
+      overlay.hidden = true;
+      overlay.classList.remove("isComplete");
+    }
 
+    function showProcessingOverlay_(message, elapsed, complete) {
+      const overlay = document.getElementById("qrProcessingOverlay");
+      const label = document.getElementById("qrProcessingLabel");
+      const clock = document.getElementById("qrProcessingElapsed");
+      if (!overlay || !label || !clock) return false;
+      hideProcessingOverlay_();
+      label.innerText = message;
+      clock.innerText = elapsed;
+      overlay.hidden = false;
+      if (complete) {
+        overlay.classList.add("isComplete");
+        // 完了は確定応答のみ。次の操作を遅らせず短時間で自動解除。
+        processingCompletionTimer = setTimeout(function() {
+          hideProcessingOverlay_();
+        }, 900);
+      }
+      return true;
+    }
+
+    // 前面操作の進行表示は常に一つ。状態名は固定し、経過時間だけ更新する。
+    // 操作・結果そのものには触れない。別の確定結果を消さない。
+    function startAnimatedDots(elementId, baseMessage) {
+      const element = document.getElementById(elementId);
       if (!element) return;
-
+      const previous = activeProcessingStatus;
+      if (previous && previous.id !== elementId) {
+        stopAnimatedDots(previous.id);
+      }
+      stopAnimatedDots(elementId);
+      const message = String(baseMessage || "").replace(/[.…]+$/, "");
+      const started = Date.now();
+      // カメラ起動は従来の画面内表示。送信・写真・取消等は中央に集約。
+      const central = elementId !== "scannerStatus" &&
+        showProcessingOverlay_(message, "0秒経過", false);
+      if (!central) hideProcessingOverlay_();
+      activeProcessingStatus = {id:elementId, message:message, central:central};
+      element.innerText = message;
       element.classList.add("isProcessing");
-
-      let dots = 0;
-
+      if (central) element.classList.add("isProcessingSource");
+      if (element.classList.contains("wizardSendStatus")) {
+        element.classList.add("isVisible", "isSending");
+      }
+      element.setAttribute("data-processing-elapsed", "0秒");
       const update = function() {
-        element.innerText =
-          baseMessage + ".".repeat(dots);
-
-        dots = (dots + 1) % 4;
+        // 別ルートが画面を更新したら旧タイマーを終了。結果を上書きしない。
+        if (!element.classList.contains("isProcessing") ||
+            element.innerText !== message) {
+          stopAnimatedDots(elementId);
+          return;
+        }
+        const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        element.setAttribute("data-processing-elapsed", seconds + "秒");
+        if (central && activeProcessingStatus && activeProcessingStatus.id === elementId) {
+          const elapsed = document.getElementById("qrProcessingElapsed");
+          if (elapsed) elapsed.innerText = seconds + "秒経過";
+        }
       };
-
-      update();
-
-      animatedDotsTimers.set(
-        elementId,
-        setInterval(update, 400)
-      );
+      animatedDotsTimers.set(elementId, setInterval(update, 1000));
     }
 
        const MODE_OPTIONS = [
@@ -1486,7 +1538,7 @@ function changePreviousSettings() {
         try {
           result = JSON.parse(responseText);
         } catch (error) {
-          throw new Error("送信結果を確認できませんでした。スプレッドシートを確認してください。");
+          throw new Error("送信結果を確認できませんでした。同じ内容を再送せず、管理者にこの画面を見せてください。");
         }
         if (!response.ok || !result.ok) {
           throw new Error(result.message || result.error || "検品結果の送信に失敗しました");
@@ -3257,13 +3309,14 @@ function changePreviousSettings() {
     }
 
     function setCancelSendStatus(message, stateClass) {
-      const element = document.getElementById(
-        getCancelSendStatusElementId()
-      );
+      const id = getCancelSendStatusElementId();
+      const element = document.getElementById(id);
       if (!element) return;
+      stopAnimatedDots(id);
       element.innerText = message || "";
       element.className =
         "wizardSendStatus isVisible " + (stateClass || "");
+      if (stateClass === "isSending") startAnimatedDots(id, message);
     }
 
     function restoreLastSuccessfulSend() {
@@ -3443,7 +3496,6 @@ function changePreviousSettings() {
       renderCancelSendButton();
       const cancelStatusElementId =
         getCancelSendStatusElementId();
-      startAnimatedDots(cancelStatusElementId, "取消中");
       setCancelSendStatus("取消中", "isSending");
 
       try {
@@ -3452,23 +3504,18 @@ function changePreviousSettings() {
          * サーバー側で取消済みなのに応答だけ途切れた場合、
          * 同じ取消を重ねて送らないため。
          */
-        const response = await fetch(GAS_URL, {
-          method:"POST",
-          headers:{"Content-Type":"text/plain"},
-          body:JSON.stringify({
-            action:"cancelSend",
-            sendId:lastSuccessfulSend.sendId,
-            sentAt:lastSuccessfulSend.sentAt
-          })
+        const {response, responseText} = await fetchInventoryWriteResponse_({
+          action:"cancelSend",
+          sendId:lastSuccessfulSend.sendId,
+          sentAt:lastSuccessfulSend.sentAt
         });
-        const responseText = await response.text();
         let result;
 
         try {
           result = JSON.parse(responseText);
         } catch (parseError) {
           const error = new Error(
-            "取消結果を確認できませんでした。スプレッドシートを確認してください。"
+            "取消結果を確認できませんでした。"
           );
           error.cancelResultUnknown = true;
           throw error;
@@ -3545,7 +3592,7 @@ function changePreviousSettings() {
           : (
               "取消結果不明\n" +
               (error.message || "通信が完了したか確認できませんでした。") +
-              "\n取消ボタンを連打せず、スプレッドシートを確認してください。" +
+              "\n再度取り消さず、管理者にこの画面を見せてください。" +
               (sendId ? "\n送信ID：" + sendId : "")
             );
 
@@ -3849,6 +3896,47 @@ scheduleClientMetrics_();
       }
     }
 
+    // 通常の在庫書込・直前送信取消の端末待機上限。
+    // 応答ヘッダだけでなく本文を受け取るまでを対象にする。
+    // GAS処理自体を取り消すものではないため、タイムアウトは結果不明。
+    async function fetchInventoryWriteResponse_(payload) {
+      const controller = new AbortController();
+      const body = JSON.stringify(payload);
+      let timeout;
+      let timedOut = false;
+      const deadline = new Promise(function(_, reject) {
+        timeout = setTimeout(function() {
+          timedOut = true;
+          controller.abort();
+          const error = new Error("60秒以内に応答がありませんでした。");
+          error.inventoryResponseTimedOut = true;
+          reject(error);
+        }, 60000);
+      });
+      try {
+        const operation = (async function() {
+          const response = await fetch(GAS_URL, {
+            method:"POST",
+            headers:{"Content-Type":"text/plain"},
+            body:body,
+            signal:controller.signal
+          });
+          const responseText = await response.text();
+          return {response, responseText};
+        })();
+        return await Promise.race([operation, deadline]);
+      } catch (error) {
+        if (timedOut) {
+          const timeoutError = new Error("60秒以内に応答がありませんでした。");
+          timeoutError.inventoryResponseTimedOut = true;
+          throw timeoutError;
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
     function sendBatchRecords(records, options) {
       const batchId = createBatchId();
       lastPendingSendId = batchId;
@@ -3880,14 +3968,7 @@ scheduleClientMetrics_();
        * GASで登録済みなのに応答だけ失われた場合の
        * 二重登録を避けるため、結果不明として止める。
        */
-      return measureClientBatch_(payload, () => fetch(GAS_URL, {
-        method:"POST",
-        headers:{
-          "Content-Type":"text/plain"
-        },
-        body:JSON.stringify(payload)
-      }).then(async function(response) {
-        const responseText = await response.text();
+      return measureClientBatch_(payload, () => fetchInventoryWriteResponse_(payload).then(function({response, responseText}) {
         let result;
 
         try {
@@ -3945,6 +4026,7 @@ scheduleClientMetrics_();
         // 計測・通信エラー履歴は元の通信結果のまま。照会は別の読み取り。
         const unknown = new Error(String(error && error.message || error));
         unknown.sendId = batchId;
+        unknown.inventoryResponseTimedOut = Boolean(error && error.inventoryResponseTimedOut);
         unknown.lookupResult = await lookupUncertainIndividualBatch_(payload);
         throw unknown;
       });
@@ -3965,6 +4047,10 @@ scheduleClientMetrics_();
 
       if (state) {
         status.classList.add(state);
+      }
+      if (state === "isSending") startAnimatedDots("wizardSendStatus", message);
+      else if (state === "isSuccess" && String(message).startsWith("送信完了 ✔")) {
+        showProcessingOverlay_("送信完了", "", true);
       }
     }
 
@@ -4460,7 +4546,13 @@ scheduleClientMetrics_();
     }
 
     async function showWizardPhotoLookupResult_(pending, button, error) {
-      const status = await lookupUncertainWizardPhoto_(pending);
+      startAnimatedDots("wizardPhotoTitleCandidate", "保存結果を確認中");
+      let status;
+      try {
+        status = await lookupUncertainWizardPhoto_(pending);
+      } finally {
+        stopAnimatedDots("wizardPhotoTitleCandidate");
+      }
       const target = document.getElementById("wizardPhotoTitleCandidate");
       if (status === "SAVED") {
         pending.saveConfirmed = true;
@@ -4917,7 +5009,7 @@ scheduleClientMetrics_();
 
       button.disabled = true;
       startWizardSendLoading();
-      let blockedButtonLabel = "送信結果不明（スプシ確認）";
+      let blockedButtonLabel = "送信結果不明（管理者確認）";
 
       try {
         const sentAt = new Date().toISOString();
@@ -5078,7 +5170,7 @@ scheduleClientMetrics_();
         pendingInventoryStateOverlays.clear();
         const lookup = error.lookupResult;
         let message = "送信結果不明\n" +
-          "スプレッドシートを確認してください。同じ内容をすぐに再送信しないでください。";
+          "同じ内容を再送せず、管理者にこの画面を見せてください。";
         let state = "isError";
         if (lookup && lookup.status === "saved") {
           message = "登録済みを確認しました ✔\n" + lookup.count + "件。再送は不要です。";
@@ -5093,10 +5185,11 @@ scheduleClientMetrics_();
         } else if (lookup && lookup.status === "partialCancelled") {
           message = "一部取消済みを確認しました\n" +
             lookup.cancelledCount + " / " + lookup.count +
-            "件が取消済みです。スプレッドシートを確認し、再送しないでください。";
-          blockedButtonLabel = "一部取消済み（スプシ確認）";
+            "件が取消済みです。同じ内容を再送せず、管理者にこの画面を見せてください。";
+          blockedButtonLabel = "一部取消済み（管理者確認）";
         }
         setWizardSendStatus(
+          (error.inventoryResponseTimedOut ? "60秒以内に応答がありませんでした。\n" : "") +
           message + "\n\n送信ID：" + sendId +
           "\n\n確認後は「最初から」で戻り、「更新」で最新データを取得してください。",
           state
