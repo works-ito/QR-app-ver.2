@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-write-timeout-ui-v1";
+    const APP_BUILD_VERSION = "2.2-master-ui-fix-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -4198,6 +4198,11 @@ scheduleClientMetrics_();
       document.getElementById("wizardPhotoArea").hidden = true;
       document.getElementById("wizardPhotoTitleArea").hidden = true;
       scannerBusy = false;
+      // マスタ選択・イレギュラー・検品に戻る場合はQRカメラを起動しない。
+      if (wizardState.receptionType !== "normal" || wizardState.mode === "検品") {
+        await stopReadOnlyScanner();
+        return;
+      }
       setTemporaryScannerStatus(message || "完了 ✔\n続けてQRを読み取れます", 1400);
       if (!scannerRunning) await startReadOnlyScanner();
     }
@@ -5386,6 +5391,8 @@ scheduleClientMetrics_();
     }
 
     async function startReadOnlyScanner() {
+      // カメラを使用するのは通常QR受付だけ。取消・写真後など別経路からも保護。
+      if (wizardState.receptionType !== "normal" || wizardState.mode === "検品") return;
       if (scannerRunning) return;
 
       if (!currentStateDataLoaded) {
