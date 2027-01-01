@@ -120,6 +120,21 @@
     @media(prefers-reduced-motion:reduce) {
       .qrProcessingSpinner {animation:none}
     }
+
+    /* キャッシュされた旧マスタ選択モジュールがボタン文言を更新しても、
+       中央進行表示と二重に見せない。レイアウトと無効状態は変えない。 */
+    #qrProcessingOverlay:not([hidden]):not(.isComplete) ~ .app #irregularMasterBatchSend {
+      color:transparent!important;
+      position:relative;
+    }
+    #qrProcessingOverlay:not([hidden]):not(.isComplete) ~ .app #irregularMasterBatchSend::after {
+      content:"まとめて送信";
+      position:absolute;
+      inset:0;
+      display:grid;
+      place-items:center;
+      color:#fff;
+    }
   </style>
 </head>
 <body>
@@ -1417,7 +1432,7 @@
   </script>
   <script src="./scanner-try-harder-dev.js?v=52"></script>
   <script src="./manual-refresh-ui-dev.js?v=103"></script>
-  <script src="./app.js?v=20270101-write-timeout-ui1"></script>
+  <script src="./app.js?v=20270101-master-ui-fix1"></script>
   <script src="./customer-search.js?v=3"></script>
   <script src="./ai-slip-analysis.js?v=2"></script>
   <script src="./sales-stockin.js?v=170"></script>
