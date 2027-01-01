@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-batch-uuid-v1";
+    const APP_BUILD_VERSION = "2.2-photo-lookup-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -4429,6 +4429,67 @@ scheduleClientMetrics_();
       }
     }
 
+    // 通信エラー時のみ、写真本体を送信せず受付IDと送信IDで一度照会。
+    async function lookupUncertainWizardPhoto_(pending) {
+      const info = pending.photoInfo || {};
+      const requestId = String(pending.photoRequestId || "").trim();
+      const sendId = String(info.sendId || "").trim();
+      if (navigator.onLine === false || !requestId || !sendId ||
+          !["shipment", "return"].includes(info.photoType)) return null;
+      const controller = new AbortController();
+      const timeout = setTimeout(function() { controller.abort(); }, 12000);
+      try {
+        document.getElementById("wizardPhotoTitleCandidate").innerText =
+          "通信エラー：写真の保存結果を確認中…";
+        const response = await fetch(GAS_URL, {
+          method:"POST", headers:{"Content-Type":"text/plain"}, signal:controller.signal,
+          body:JSON.stringify({action:"lookupPhotoSaveResult",
+            photoRequestId:requestId, sendId:sendId, photoType:info.photoType})
+        });
+        if (!response.ok) return null;
+        const result = await response.json();
+        if (!result || result.ok !== true || result.photoRequestId !== requestId ||
+            result.sendId !== sendId || result.photoType !== info.photoType ||
+            !["SAVED","NOT_FOUND","CANCELLED","CONFLICT"].includes(result.status)) return null;
+        return result.status;
+      } catch (_) {
+        return null;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function showWizardPhotoLookupResult_(pending, button, error) {
+      const status = await lookupUncertainWizardPhoto_(pending);
+      const target = document.getElementById("wizardPhotoTitleCandidate");
+      if (status === "SAVED") {
+        pending.saveConfirmed = true;
+        target.innerText = "写真は保存済みです ✔（再送不要）";
+        try {
+          await finishWizardSavedPhoto(pending);
+          alert("写真は保存済みでした。再送は不要です。");
+        } catch (_) {
+          alert("写真は保存済みです。再送信は不要です。受付画面に戻れない場合は再読み込みしてください。");
+        }
+        return;
+      }
+      if (status === "CANCELLED" || status === "CONFLICT") pending.photoLookupOnly = true;
+      if (pending.photoLookupOnly) {
+        target.innerText = status === "CANCELLED"
+          ? "写真の送信は取消済みです。再送せず管理者に確認してください。"
+          : "写真の保存記録に不一致があるか、照会結果を確認できません。再送せず管理者に確認してください。";
+        button.innerText = "保存結果を再確認";
+        return;
+      }
+      if (status === "NOT_FOUND") {
+        target.innerText = "写真の保存記録がまだ確認できません。\n元の処理が続いている可能性もあります。少し待ってから同じ内容で再試行してください。";
+      } else {
+        target.innerText = "写真の保存結果を確認できませんでした。\n保存済みの可能性があります。同じ内容で再試行できます。" +
+          (error ? "\n" + (error.message || String(error)) : "");
+      }
+      button.innerText = "同じ内容で保存を再試行";
+    }
+
     async function saveWizardPhotoNow() {
       if (wizardPostSendBusy || !wizardPendingPhotoSave) return;
       const pending = wizardPendingPhotoSave;
@@ -4437,6 +4498,11 @@ scheduleClientMetrics_();
       const button = document.getElementById("wizardConfirmPhotoTitleButton");
       startAnimatedDots("wizardPhotoTitleCandidate", "写真を保存中");
       try {
+        if (pending.photoLookupOnly) {
+          stopAnimatedDots("wizardPhotoTitleCandidate");
+          await showWizardPhotoLookupResult_(pending, button);
+          return;
+        }
         const photoInfo = pending.photoInfo;
         // Freeze the exact request for retry, including the collage and title.
         if (!pending.requestBody) {
@@ -4492,6 +4558,10 @@ scheduleClientMetrics_();
           document.getElementById("wizardPhotoTitleArea").hidden = true;
           console.error("保存済み写真の完了表示に失敗しました", error);
           alert("写真は保存済みです。再送信は不要です。受付画面に戻れない場合は再読み込みしてください。");
+          return;
+        }
+        if (pending.saveAttempted && ["shipment","return"].includes(pending.photoInfo.photoType)) {
+          await showWizardPhotoLookupResult_(pending, button, error);
           return;
         }
         const message = pending.saveAttempted
