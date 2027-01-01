@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-master-ui-fix-v1";
+    const APP_BUILD_VERSION = "2.2-photo-prefetch-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -87,6 +87,8 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let wizardSelectedPhotos = [];
     let wizardCurrentSlipInfo = null;
     let wizardSlipAnalysisSource = null;
+    let wizardSlipAnalysisTask = null;
+    let wizardCollageTask = null;
     let wizardPendingPhotoSave = null;
     let wizardPostSendBusy = false;
     let wizardReturnMemoConfirmed = false;
@@ -3552,7 +3554,7 @@ function changePreviousSettings() {
           wizardPostSendContext = null;
           wizardSelectedPhotos = [];
           wizardCurrentSlipInfo = null;
-          wizardSlipAnalysisSource = null;
+          invalidateWizardSlipAnalysis();
           wizardPendingPhotoSave = null;
           document.getElementById("wizardPostSendArea").hidden = true;
           document.getElementById("wizardRecMemoArea").hidden = true;
@@ -4174,6 +4176,7 @@ scheduleClientMetrics_();
     }
 
     async function resumeWizardContinuousScan(message) {
+      invalidateWizardSlipAnalysis();
       if (
         typeof finishWizardSessionAfterSend === "function" &&
         await finishWizardSessionAfterSend(message)
@@ -4183,7 +4186,7 @@ scheduleClientMetrics_();
       wizardPostSendContext = null;
       wizardSelectedPhotos = [];
       wizardCurrentSlipInfo = null;
-      wizardSlipAnalysisSource = null;
+      invalidateWizardSlipAnalysis();
       wizardPendingPhotoSave = null;
       /*
        * 写真・追記の完了後も、直前送信の取消期限内は
@@ -4253,6 +4256,7 @@ scheduleClientMetrics_();
 
     async function beginWizardPostSendFlow(context) {
       if (!context || !context.records.length) return;
+      invalidateWizardSlipAnalysis();
       wizardPostSendContext = context;
       await stopReadOnlyScanner();
       scannerBusy = true;
@@ -4282,7 +4286,7 @@ scheduleClientMetrics_();
     function openWizardPhotoArea(context) {
       wizardSelectedPhotos = [];
       wizardCurrentSlipInfo = null;
-      wizardSlipAnalysisSource = null;
+      invalidateWizardSlipAnalysis();
       document.getElementById("wizardSkipPhotosButton").hidden = false;
       document.getElementById("wizardPhotoHeading").innerText =
         context.mode === "出庫" ? "出庫写真の添付" : "返却写真の添付";
@@ -4308,7 +4312,7 @@ scheduleClientMetrics_();
       };
       wizardSelectedPhotos = [];
       wizardCurrentSlipInfo = null;
-      wizardSlipAnalysisSource = null;
+      invalidateWizardSlipAnalysis();
       document.getElementById("wizardPhotoHeading").innerText = "イレギュラー受付写真";
       document.getElementById("wizardIrregularSlipChoice").hidden = false;
       document.querySelectorAll('input[name="wizardIrregularSlipChoice"]').forEach(function(radio) {
@@ -4325,6 +4329,54 @@ scheduleClientMetrics_();
       scrollToWizardPostSend("wizardPhotoArea");
     }
 
+    function invalidateWizardSlipAnalysis() {
+      invalidateWizardCollageTask();
+      const task = wizardSlipAnalysisTask;
+      wizardSlipAnalysisTask = null;
+      wizardSlipAnalysisSource = null;
+      wizardCurrentSlipInfo = null;
+      if (task && !task.settled) task.controller.abort();
+    }
+
+    function wizardHasSlipForAnalysis(context) {
+      if (!context || !context.isIrregular) return Boolean(context);
+      const choice = document.querySelector('input[name="wizardIrregularSlipChoice"]:checked');
+      return !choice || choice.value === "伝票あり";
+    }
+
+    function startWizardSlipAnalysis(foreground = false) {
+      const context = wizardPostSendContext;
+      const file = wizardSelectedPhotos[0];
+      if (!context || !file || !wizardHasSlipForAnalysis(context)) return null;
+      // Irregular intake may contain only machine photos; wait for explicit confirmation.
+      if (context.isIrregular && !foreground) return null;
+      const photoType = context.isIrregular ? "irregular" :
+        context.mode === "出庫" ? "shipment" : "return";
+      const existing = wizardSlipAnalysisTask;
+      if (existing && existing.context === context && existing.file === file &&
+          existing.photoType === photoType) return existing;
+      if (wizardSlipAnalysisSource === file) return null;
+      // Old cached AI scripts still work through the original foreground entry point.
+      if (typeof window.requestWizardSlipPhoto !== "function") return null;
+      if (existing) invalidateWizardSlipAnalysis();
+      let resolveImageReady;
+      const task = {context, file, photoType, controller:new AbortController(),
+        settled:false, promise:null, imageReady:new Promise(resolve => { resolveImageReady = resolve; })};
+      wizardSlipAnalysisTask = task;
+      task.promise = Promise.resolve().then(function() {
+        if (task.controller.signal.aborted) return null;
+        return window.requestWizardSlipPhoto(file, photoType, task.controller, resolveImageReady);
+      }).catch(function(error) {
+        console.warn("伝票情報取得失敗（先行解析）", error);
+        return null;
+      }).then(function(result) {
+        task.settled = true;
+        resolveImageReady(); // also release on failure or older cached AI script
+        return result;
+      });
+      return task;
+    }
+
     function addWizardPhotos(fileList) {
       if (wizardPostSendBusy || (wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted)) return;
       const files = Array.from(fileList || []);
@@ -4333,18 +4385,20 @@ scheduleClientMetrics_();
         alert("写真は最大6枚までです\n現在：" + wizardSelectedPhotos.length + "枚");
         return;
       }
+      invalidateWizardCollageTask();
       wizardSelectedPhotos.push.apply(wizardSelectedPhotos, files);
       wizardPendingPhotoSave = null;
       document.getElementById("wizardPhotoPreview").innerText =
         wizardSelectedPhotos.length + "枚追加済み\n最大6枚まで。1枚のコラージュ画像にして保存します。";
       document.getElementById("wizardSavePhotosButton").hidden = false;
+      startWizardSlipAnalysis();
     }
 
     function clearWizardPhotos() {
       if (wizardPostSendBusy || (wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted)) return;
       wizardSelectedPhotos = [];
       wizardCurrentSlipInfo = null;
-      wizardSlipAnalysisSource = null;
+      invalidateWizardSlipAnalysis();
       wizardPendingPhotoSave = null;
       document.getElementById("wizardPhotoCameraInput").value = "";
       document.getElementById("wizardPhotoLibraryInput").value = "";
@@ -4398,33 +4452,103 @@ scheduleClientMetrics_();
       context.drawImage(image, x + (width - drawWidth) / 2, y + (height - drawHeight) / 2, drawWidth, drawHeight);
     }
 
-    async function makeWizardPhotoCollage(files, info) {
-      const images = [];
-      for (const file of files) images.push(await loadWizardPhotoImage(file));
+    function sameWizardCollageFiles(a, b) {
+      return a.length === b.length && a.every((file, index) => file === b[index]);
+    }
+
+    function invalidateWizardCollageTask() {
+      const task = wizardCollageTask;
+      wizardCollageTask = null;
+      if (!task) return;
+      task.cancelled = true;
+      if (task.canvas) {
+        task.canvas.width = 0;
+        task.canvas = null;
+      }
+    }
+
+    function isWizardCollageTaskCurrent(task) {
+      return task && task === wizardCollageTask && !task.cancelled &&
+        task.context === wizardPostSendContext &&
+        sameWizardCollageFiles(task.files, wizardSelectedPhotos);
+    }
+
+    // Paint only the photo cells. Keep just one decoded original in memory at a time.
+    async function prepareWizardCollageCanvas(files, isCurrent) {
       const cellWidth = 800, cellHeight = 600, headerHeight = 150;
       const canvas = document.createElement("canvas");
       canvas.width = cellWidth * 3;
       canvas.height = cellHeight * 2 + headerHeight;
-      const context = canvas.getContext("2d");
-      context.fillStyle = "#fff";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      context.fillStyle = "#000";
-      context.font = "28px sans-serif";
-      context.fillText(info.mode + "写真", 16, 36);
-      context.font = "20px sans-serif";
-      context.fillText("日時：" + new Date().toLocaleString("ja-JP"), 16, 72);
-      context.fillText("担当：" + (info.user || "") + "　拠点：" + (info.location || ""), 16, 106);
-      context.fillText("送信ID：" + (info.sendId || ""), 580, 72);
-      context.fillText("QR：" + (info.ids || []).join(" ").slice(0, 120), 580, 106);
-      images.forEach(function(image, index) {
-        const x = (index % 3) * cellWidth;
-        const y = Math.floor(index / 3) * cellHeight + headerHeight;
-        context.save();
-        context.beginPath(); context.rect(x, y, cellWidth, cellHeight); context.clip();
-        drawWizardImageCover(context, image, x, y, cellWidth, cellHeight);
-        context.restore();
+      try {
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("画像合成を開始できません");
+        context.fillStyle = "#fff";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        for (let index = 0; index < files.length; index++) {
+          if (!isCurrent()) throw new Error("写真選択が変更されました");
+          const image = await loadWizardPhotoImage(files[index]);
+          if (!isCurrent()) throw new Error("写真選択が変更されました");
+          const x = (index % 3) * cellWidth;
+          const y = Math.floor(index / 3) * cellHeight + headerHeight;
+          context.save();
+          context.beginPath(); context.rect(x, y, cellWidth, cellHeight); context.clip();
+          drawWizardImageCover(context, image, x, y, cellWidth, cellHeight);
+          context.restore();
+        }
+        return canvas;
+      } catch (error) {
+        canvas.width = 0;
+        throw error;
+      }
+    }
+
+    function startWizardCollageTask(imageReady) {
+      const context = wizardPostSendContext;
+      const files = wizardSelectedPhotos.slice();
+      if (!context || !files.length) return null;
+      if (isWizardCollageTaskCurrent(wizardCollageTask)) return wizardCollageTask;
+      invalidateWizardCollageTask();
+      const task = {context, files, cancelled:false, canvas:null, promise:null};
+      wizardCollageTask = task;
+      task.promise = Promise.resolve(imageReady).then(async function() {
+        if (!isWizardCollageTaskCurrent(task)) return null;
+        const canvas = await prepareWizardCollageCanvas(files, () => isWizardCollageTaskCurrent(task));
+        if (!isWizardCollageTaskCurrent(task)) {
+          canvas.width = 0;
+          return null;
+        }
+        task.canvas = canvas;
+        return canvas;
+      }).catch(function(error) {
+        if (isWizardCollageTaskCurrent(task)) console.warn("写真の先行合成に失敗（確定時に通常の合成を試行）", error);
+        return null;
       });
-      return canvas.toDataURL("image/jpeg", 0.85);
+      return task;
+    }
+
+    // Draw the header and encode only at explicit confirmation. No early upload.
+    async function makeWizardPhotoCollage(files, info, task) {
+      let canvas = null;
+      if (isWizardCollageTaskCurrent(task) && sameWizardCollageFiles(files, task.files)) {
+        canvas = await task.promise;
+        if (!isWizardCollageTaskCurrent(task)) canvas = null;
+      }
+      if (!canvas) canvas = await prepareWizardCollageCanvas(files, () => true);
+      try {
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#000";
+        context.font = "28px sans-serif";
+        context.fillText(info.mode + "写真", 16, 36);
+        context.font = "20px sans-serif";
+        context.fillText("日時：" + new Date().toLocaleString("ja-JP"), 16, 72);
+        context.fillText("担当：" + (info.user || "") + "　拠点：" + (info.location || ""), 16, 106);
+        context.fillText("送信ID：" + (info.sendId || ""), 580, 72);
+        context.fillText("QR：" + (info.ids || []).join(" ").slice(0, 120), 580, 106);
+        return canvas.toDataURL("image/jpeg", 0.85);
+      } finally {
+        canvas.width = 0;
+        if (task && task === wizardCollageTask) invalidateWizardCollageTask();
+      }
     }
 
     function buildWizardPhotoInfo(context) {
@@ -4511,7 +4635,7 @@ scheduleClientMetrics_();
         wizardPendingPhotoSave = null;
         wizardSelectedPhotos = [];
         wizardCurrentSlipInfo = null;
-        wizardSlipAnalysisSource = null;
+        invalidateWizardSlipAnalysis();
         wizardPostSendContext = null;
         try { resetWizard(); } catch (resetError) {
           console.error("受付画面の復帰に失敗しました", resetError);
@@ -4603,7 +4727,7 @@ scheduleClientMetrics_();
         const photoInfo = pending.photoInfo;
         // Freeze the exact request for retry, including the collage and title.
         if (!pending.requestBody) {
-          const collage = await makeWizardPhotoCollage(pending.files, photoInfo);
+          const collage = await makeWizardPhotoCollage(pending.files, photoInfo, pending.collageTask);
           const action = photoInfo.photoType === "irregular"
             ? "saveIrregularRegistration"
             : photoInfo.photoType === "shipment" ? "saveShipmentPhoto" : "saveReturnPhoto";
@@ -4679,6 +4803,8 @@ scheduleClientMetrics_();
         return await saveWizardPhotoNow();
       }
       setWizardPhotoBusy(true);
+      const slipRadios = document.querySelectorAll('input[name="wizardIrregularSlipChoice"]');
+      slipRadios.forEach(function(radio) { radio.disabled = true; });
       try {
         const isIrregular = Boolean(wizardPostSendContext.isIrregular);
         const slipChoice = isIrregular
@@ -4688,16 +4814,33 @@ scheduleClientMetrics_();
         if (isIrregular) {
           const selectedSlipStatus = hasSlip ? "伝票あり" : "伝票なし";
           if (wizardPostSendContext.irregularRecord.slipStatus !== selectedSlipStatus) {
+            // The current task is keyed to the actual radio selection, not the stored default.
             wizardSlipAnalysisSource = null;
-            wizardCurrentSlipInfo = null;
+            wizardCurrentSlipInfo = null; // keep valid prefetched task
           }
           wizardPostSendContext.irregularRecord.slipStatus = selectedSlipStatus;
         }
         const firstPhoto = wizardSelectedPhotos[0];
+        let collageTask = null;
+        if (!hasSlip) invalidateWizardSlipAnalysis();
         if (hasSlip && wizardSlipAnalysisSource !== firstPhoto) {
-          wizardSlipAnalysisSource = firstPhoto;
-          await analyzeWizardSlipPhoto(firstPhoto, isIrregular ? "irregular" :
-            wizardPostSendContext.mode === "出庫" ? "shipment" : "return");
+          const context = wizardPostSendContext;
+          const task = startWizardSlipAnalysis(true);
+          if (task) {
+            collageTask = startWizardCollageTask(task.imageReady);
+            if (!task.settled) startAnimatedDots("wizardPhotoPreview", "伝票情報を確認しています");
+            let info;
+            try { info = await task.promise; }
+            finally { stopAnimatedDots("wizardPhotoPreview"); }
+            if (task !== wizardSlipAnalysisTask || context !== wizardPostSendContext ||
+                firstPhoto !== wizardSelectedPhotos[0] || !wizardHasSlipForAnalysis(context)) return;
+            wizardCurrentSlipInfo = info;
+            wizardSlipAnalysisSource = firstPhoto;
+          } else {
+            wizardSlipAnalysisSource = firstPhoto;
+            await analyzeWizardSlipPhoto(firstPhoto, isIrregular ? "irregular" :
+              context.mode === "出庫" ? "shipment" : "return");
+          }
         }
         if (!hasSlip || !wizardCurrentSlipInfo) {
           wizardCurrentSlipInfo = {
@@ -4707,7 +4850,9 @@ scheduleClientMetrics_();
           };
         }
         const photoInfo = buildWizardPhotoInfo(wizardPostSendContext);
+        if (!collageTask) collageTask = startWizardCollageTask();
         wizardPendingPhotoSave = {
+          collageTask:collageTask,
           files:wizardSelectedPhotos.slice(), photoInfo:photoInfo,
           photoRequestId:wizardPendingPhotoSave ? wizardPendingPhotoSave.photoRequestId : createWizardPhotoRequestId(),
           saveAttempted:false, saveConfirmed:false, requestBody:null
@@ -4726,6 +4871,7 @@ scheduleClientMetrics_();
         document.getElementById("wizardPhotoPreview").innerText =
           "写真の準備に失敗しました。もう一度操作してください。\n" + (error.message || String(error));
       } finally {
+        slipRadios.forEach(function(radio) { radio.disabled = false; });
         setWizardPhotoBusy(false);
       }
     }
@@ -4789,7 +4935,7 @@ scheduleClientMetrics_();
       wizardPostSendContext = null;
       wizardSelectedPhotos = [];
       wizardCurrentSlipInfo = null;
-      wizardSlipAnalysisSource = null;
+      invalidateWizardSlipAnalysis();
       wizardPendingPhotoSave = null;
       document.getElementById("wizardPostSendArea").hidden = true;
       document.getElementById("wizardIrregularArea").hidden = true;
@@ -7035,7 +7181,7 @@ scheduleClientMetrics_();
   wizardPostSendContext = null;
   wizardSelectedPhotos = [];
   wizardCurrentSlipInfo = null;
-  wizardSlipAnalysisSource = null;
+  invalidateWizardSlipAnalysis();
   wizardPendingPhotoSave = null;
   
   document.getElementById("wizardIrregularArea").hidden = true;
@@ -7275,6 +7421,14 @@ document.getElementById("wizardPhotoCameraInput").addEventListener("change", fun
 });
 document.getElementById("wizardPhotoLibraryInput").addEventListener("change", function(event) {
   addWizardPhotos(event.target.files); event.target.value = "";
+});
+document.querySelectorAll('input[name="wizardIrregularSlipChoice"]').forEach(function(radio) {
+  radio.addEventListener("change", function() {
+    if (!radio.checked || wizardPostSendBusy || !wizardPostSendContext ||
+        !wizardPostSendContext.isIrregular ||
+        (wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted)) return;
+    invalidateWizardSlipAnalysis();
+  });
 });
 document.getElementById("wizardClearPhotosButton").addEventListener("click", clearWizardPhotos);
 document.getElementById("wizardSavePhotosButton").addEventListener("click", prepareWizardPhotoSave);
