@@ -15,9 +15,121 @@
     .customerSearchResult strong {display:block;font-size:17px}
     .customerSearchPerson {font-size:14px;color:#53626a;margin-top:4px}
     #customerSearchPanel [aria-pressed="true"] {background:#1458aa;color:white}
+
+    /* 操作中表示： 状態名を1つ、経過秒数と回転マークを表示 */
+    .isProcessing,
+    .wizardSendStatus.isVisible.isProcessing {
+      display:grid;
+      grid-template-columns:25px minmax(0,1fr) auto;
+      align-items:center;
+      gap:12px;
+      min-height:58px;
+      padding:12px 14px;
+      border:1px solid #b7d2f1;
+      border-radius:12px;
+      background:linear-gradient(120deg,#f8fbff,#e9f3ff);
+      box-shadow:0 2px 8px rgba(20,88,170,.08);
+      text-align:left;
+      font-size:15px;
+      font-weight:800;
+      line-height:1.35;
+      color:#16487b!important;
+    }
+    .isProcessing::before {
+      content:"";
+      display:block;
+      width:23px;
+      height:23px;
+      box-sizing:border-box;
+      border:3px solid #c9e0f7;
+      border-top-color:#1769bd;
+      border-radius:50%;
+      animation:qrOperationSpin .85s linear infinite;
+    }
+    .isProcessing::after {
+      content:attr(data-processing-elapsed);
+      min-width:36px;
+      padding:5px 7px;
+      background:#fff;
+      border:1px solid #c9dcf3;
+      border-radius:7px;
+      color:#315c87;
+      font-size:12px;
+      font-weight:700;
+      font-variant-numeric:tabular-nums;
+      text-align:center;
+      white-space:nowrap;
+    }
+    @keyframes qrOperationSpin {to{transform:rotate(360deg)}}
+    @media (prefers-reduced-motion:reduce) {
+      .isProcessing::before {animation:none}
+    }
+
+    /* 背景を白く薄め、操作の表示は端末の画面中央に固定する。 */
+    .isProcessing.isProcessingSource {display:none!important}
+    .qrProcessingOverlay[hidden] {display:none!important}
+    .qrProcessingOverlay {
+      position:fixed;
+      inset:0;
+      z-index:3000;
+      display:grid;
+      place-items:center;
+      padding:16px;
+      background:rgba(255,255,255,.80);
+      /* 既存の送信操作ガードを維持し、復帰・エラー表示を妨げない。 */
+      pointer-events:none;
+      box-sizing:border-box;
+    }
+    .qrProcessingCard {
+      width:min(100%, 370px);
+      box-sizing:border-box;
+      display:grid;
+      grid-template-columns:26px minmax(0,1fr) auto;
+      align-items:center;
+      gap:12px;
+      min-height:64px;
+      padding:14px 16px;
+      border:1px solid #7ab8f2;
+      border-radius:14px;
+      background:#e4f2fc;
+      color:#075ec5;
+      font-size:16px;
+      font-weight:800;
+      box-shadow:0 4px 18px rgba(26,88,150,.08);
+    }
+    .qrProcessingSpinner {
+      width:26px;height:26px;
+      border:3px solid transparent;
+      border-top-color:#0764d4;
+      border-left-color:#0764d4;
+      border-bottom-color:#0764d4;
+      border-radius:50%;box-sizing:border-box;
+      animation:qrOperationSpin .85s linear infinite;
+    }
+    .qrProcessingLabel {min-width:0;overflow-wrap:anywhere;line-height:1.35}
+    .qrProcessingElapsed {font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+    .qrProcessingOverlay.isComplete .qrProcessingCard {
+      grid-template-columns:1fr;
+      text-align:center;
+      border-color:#8dd5bf;
+      background:#e3f3ed;
+      color:#087858;
+    }
+    .qrProcessingOverlay.isComplete .qrProcessingSpinner,
+    .qrProcessingOverlay.isComplete .qrProcessingElapsed {display:none}
+    @media(prefers-reduced-motion:reduce) {
+      .qrProcessingSpinner {animation:none}
+    }
   </style>
 </head>
 <body>
+<div id="qrProcessingOverlay" class="qrProcessingOverlay" hidden>
+  <div class="qrProcessingCard" role="status" aria-live="polite">
+    <span class="qrProcessingSpinner" aria-hidden="true"></span>
+    <span id="qrProcessingLabel" class="qrProcessingLabel"></span>
+    <span id="qrProcessingElapsed" class="qrProcessingElapsed" aria-hidden="true"></span>
+  </div>
+</div>
 <main class="app">
     <header class="appHeader">
       <div class="brand">
@@ -1305,7 +1417,7 @@
   </script>
   <script src="./scanner-try-harder-dev.js?v=52"></script>
   <script src="./manual-refresh-ui-dev.js?v=103"></script>
-  <script src="./app.js?v=20270101-photo-lookup1"></script>
+  <script src="./app.js?v=20270101-write-timeout-ui1"></script>
   <script src="./customer-search.js?v=3"></script>
   <script src="./ai-slip-analysis.js?v=2"></script>
   <script src="./sales-stockin.js?v=170"></script>
