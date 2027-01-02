@@ -10,7 +10,7 @@
   const STYLE_ID = "irregularMasterPickerDevStyle";
   const ROOT_ID = "irregularMasterPickerDev";
   const MANAGED_PAGE_SIZE = 40;
-  const ITEM_PAGE_SIZE = 20;
+  const ITEM_PAGE_SIZE = 10;
 
   const CATEGORY_ORDER = [
     "解体機械","発電機","溶接機","照明系","散水機","高圧洗浄機",
