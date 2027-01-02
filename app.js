@@ -98,6 +98,38 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     let wizardIrregularDetected = null;
     let quantityInspectionSelections = [];
     let quantityInspectionBusy = false;
+    const QUANTITY_INSPECTION_PENDING_KEY = "qrQuantityInspectionPendingV1";
+
+    // 結果不明の内容は端末に残し、再起動後も同じIDで照会する。
+    function readPendingQuantityInspection_() {
+      try {
+        const raw = localStorage.getItem(QUANTITY_INSPECTION_PENDING_KEY);
+        if (!raw) return null;
+        const value = JSON.parse(raw);
+        if (!value || value.action !== "quantityInspection" ||
+            !value.sendId || value.batchId !== value.sendId ||
+            !Array.isArray(value.items) || !value.items.length) return {invalid:true};
+        return value;
+      } catch (_) {
+        return {invalid:true};
+      }
+    }
+
+    function clearPendingQuantityInspection_(sendId) {
+      const pending = readPendingQuantityInspection_();
+      if (pending && pending.sendId === sendId) {
+        try { localStorage.removeItem(QUANTITY_INSPECTION_PENDING_KEY); }
+        catch (_) { return false; }
+        return readPendingQuantityInspection_() === null;
+      }
+      return pending === null;
+    }
+
+    function pendingInspectionMessage_(pending) {
+      return pending && pending.invalid
+        ? "前回の検品記録を確認できません。管理者にこの画面を見せてください。"
+        : "前回の検品結果が未確認です。同じ内容を再送せず、保存結果を確認してください。\n送信ID：" + pending.sendId;
+    }
 
     function stopAnimatedDots(elementId) {
       const timer = animatedDotsTimers.get(elementId);
@@ -1377,9 +1409,16 @@ function changePreviousSettings() {
         "wizardSendStatus";
       document.getElementById("quantityInspectionStatus").innerText = "";
       renderQuantityInspectionRows();
+      const pending = readPendingQuantityInspection_();
+      if (pending) {
+        const status = document.getElementById("quantityInspectionStatus");
+        status.className = "wizardSendStatus isVisible isError";
+        status.innerText = pendingInspectionMessage_(pending);
+      }
     }
 
     function addQuantityInspectionItem() {
+      if (quantityInspectionBusy || readPendingQuantityInspection_()) return;
       const itemCode =
         document.getElementById("quantityInspectionItemSelect").value;
       if (!itemCode) return;
@@ -1406,6 +1445,8 @@ function changePreviousSettings() {
     function renderQuantityInspectionRows() {
       const container = document.getElementById("quantityInspectionRows");
       container.replaceChildren();
+      const pending = readPendingQuantityInspection_();
+      const blocked = quantityInspectionBusy || Boolean(pending);
 
       quantityInspectionSelections.forEach(function(item, index) {
         const card = document.createElement("div");
@@ -1426,7 +1467,9 @@ function changePreviousSettings() {
         remove.type = "button";
         remove.className = "quantityInspectionRemove";
         remove.textContent = "削除";
+        remove.disabled = blocked;
         remove.addEventListener("click", function() {
+          if (quantityInspectionBusy || readPendingQuantityInspection_()) return;
           quantityInspectionSelections.splice(index, 1);
           renderQuantityInspectionRows();
         });
@@ -1449,7 +1492,9 @@ function changePreviousSettings() {
           input.step = "1";
           input.value = item[field.key] || "";
           input.placeholder = "0";
+          input.disabled = blocked;
           input.addEventListener("input", function() {
+            if (quantityInspectionBusy || readPendingQuantityInspection_()) return;
             item[field.key] = Number(input.value || 0);
             updateQuantityInspectionRemaining(card, item);
           });
@@ -1465,8 +1510,13 @@ function changePreviousSettings() {
         updateQuantityInspectionRemaining(card, item);
       });
 
-      document.getElementById("quantityInspectionSendButton").disabled =
-        quantityInspectionSelections.length === 0 || quantityInspectionBusy;
+      const send = document.getElementById("quantityInspectionSendButton");
+      send.innerText = pending ? "保存結果を確認" : "検品結果をまとめて送信";
+      send.disabled = quantityInspectionBusy || (pending
+        ? Boolean(pending.invalid) : quantityInspectionSelections.length === 0);
+      const select = document.getElementById("quantityInspectionItemSelect");
+      select.disabled = blocked || select.options.length === 0;
+      document.getElementById("quantityInspectionAddButton").disabled = select.disabled;
     }
 
     function updateQuantityInspectionRemaining(card, item) {
@@ -1478,101 +1528,249 @@ function changePreviousSettings() {
       element.classList.toggle("isError", remaining < 0);
     }
 
-    async function sendQuantityInspection() {
-      if (quantityInspectionBusy) return;
-      if (quantityInspectionSelections.length === 0) {
-        alert("検品する品目を追加してください");
-        return;
-      }
+    function inspectionExpectedRows_(payload) {
+      return payload.items.reduce(function(count, item) {
+        return count + (Number(item.completedQuantity) > 0 ? 1 : 0) +
+          (Number(item.discardedQuantity) > 0 ? 1 : 0);
+      }, 0);
+    }
 
-      const invalid = quantityInspectionSelections.find(function(item) {
-        const complete = Number(item.completedQuantity || 0);
-        const discard = Number(item.discardedQuantity || 0);
-        return !Number.isInteger(complete) || complete < 0 ||
-          !Number.isInteger(discard) || discard < 0 ||
-          complete + discard <= 0 ||
-          complete + discard > item.pendingQuantity;
+    function isInspectionWriteConfirmed_(payload, result) {
+      if (!result || !result.ok || result.sendId !== payload.sendId ||
+          result.status !== "INSPECTION_SAVED_MATCH" ||
+          result.successCount !== inspectionExpectedRows_(payload) ||
+          result.failedCount !== 0 || !Number.isFinite(result.savedAt) ||
+          !Array.isArray(result.results) ||
+          result.results.length !== result.successCount ||
+          !Array.isArray(result.quantityInspectionBalances) ||
+          !Array.isArray(result.quantityStockBalances)) return false;
+      const expected = [];
+      payload.items.forEach(function(item, index) {
+        if (Number(item.completedQuantity) > 0) expected.push([index,item.itemCode,"completed",Number(item.completedQuantity)]);
+        if (Number(item.discardedQuantity) > 0) expected.push([index,item.itemCode,"discarded",Number(item.discardedQuantity)]);
       });
-      if (invalid) {
-        alert(invalid.displayName + "の数量を確認してください");
+      const ids = new Set();
+      return result.results.every(function(row) {
+        const idx = expected.findIndex(x => x[0] === row.index &&
+          String(x[1]).toLowerCase() === String(row.qr).toLowerCase() &&
+          x[2] === row.resultType && x[3] === row.quantity);
+        if (idx < 0 || row.ok !== true || !row.logId || ids.has(row.logId)) return false;
+        expected.splice(idx,1);
+        ids.add(row.logId);
+        return true;
+      }) && expected.length === 0;
+    }
+
+    // 照会は読取専用で、送信そのものは決して自動再実行しない。
+    async function checkQuantityInspectionSaved_(payload) {
+      const controller = new AbortController();
+      let timer;
+      try {
+        const deadline = new Promise(function(_, reject) {
+          timer = setTimeout(function() {
+            controller.abort();
+            reject(new Error("照会の応答がありません"));
+          }, 10000);
+        });
+        const operation = (async function() {
+          const response = await fetch(GAS_URL, {
+            method:"POST", headers:{"Content-Type":"text/plain"},
+            body:JSON.stringify(Object.assign({},payload,{action:"verifyQuantityInspectionSaved"})),
+            signal:controller.signal
+          });
+          if (!response.ok) return null;
+          return JSON.parse(await response.text());
+        })();
+        const result = await Promise.race([operation,deadline]);
+        if (!result || !result.ok || result.sendId !== payload.sendId) return null;
+        if (result.savedConfirmed === false &&
+            ["INSPECTION_NOT_RECEIVED","INSPECTION_NOT_SAVED"].includes(result.status)) return result;
+        if (result.savedCount !== inspectionExpectedRows_(payload) ||
+            !Number.isFinite(result.savedAt)) return null;
+        if (result.status === "INSPECTION_SAVED_MATCH" &&
+            result.savedConfirmed === true && result.cancelledCount === 0) return result;
+        if (result.status === "INSPECTION_CANCELLED" &&
+            result.savedConfirmed === false &&
+            result.cancelledCount === result.savedCount) return result;
+        if (result.status === "INSPECTION_PARTIALLY_CANCELLED" &&
+            result.savedConfirmed === false &&
+            Number.isInteger(result.cancelledCount) &&
+            result.cancelledCount > 0 && result.cancelledCount < result.savedCount) return result;
+        return null;
+      } catch (_) {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function setInspectionStatus_(message, cls) {
+      stopAnimatedDots("quantityInspectionStatus");
+      const status = document.getElementById("quantityInspectionStatus");
+      status.className = "wizardSendStatus isVisible " + cls;
+      status.innerText = message;
+    }
+
+    function finishUnregisteredQuantityInspection_(payload, message) {
+      if (!clearPendingQuantityInspection_(payload.sendId)) {
+        setInspectionStatus_("未登録を確認しましたが、端末の記録を解除できません。管理者に確認してください。","isError");
         return;
       }
+      setInspectionStatus_(message,"isError");
+    }
 
-      const summary = quantityInspectionSelections.map(function(item) {
-        return item.displayName + "：完成 " + item.completedQuantity +
-          item.unit + "／廃棄 " + item.discardedQuantity + item.unit;
-      }).join("\n");
-      if (!confirm("次の検品結果を送信します。\n\n" + summary)) return;
+    async function closeUnreceivedInspectionFromApp_(payload) {
+      // 利用者が選択した場合のみ、受付記録を閉じる。新しい検品送信はしない。
+      if (!confirm("前回の受付が見つかりません。元の送信IDを無効化して、入力し直せるようにしますか？")) return false;
+      startAnimatedDots("quantityInspectionStatus","前回の送信を確認中");
+      try {
+        const {response,responseText} = await fetchInventoryWriteResponse_({
+          action:"closeUnreceivedQuantityInspection", sendId:payload.sendId, confirmClose:true
+        });
+        const result = JSON.parse(responseText);
+        return response.ok && result.ok && result.sendId === payload.sendId &&
+          result.status === "INSPECTION_NOT_SAVED";
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function finishConfirmedQuantityInspection_(payload, result, fromLookup) {
+      const overlap = appInitialDataLoading || currentStateDataLoading || pendingInventoryRefresh;
+      inventoryMutationEpoch++;
+      if (fromLookup) {
+        // 過去の結果照会は現時点の在庫とは別。必ず最新在庫を取得する。
+        if (!await refreshInventoryInBackground()) {
+          setInspectionStatus_("保存結果は確認できましたが、最新在庫の取得に失敗しました。もう一度保存結果を確認してください。\n送信ID：" + payload.sendId,"isError");
+          return;
+        }
+      } else {
+        quantityInspectionBalances = result.quantityInspectionBalances;
+        quantityStockBalances = result.quantityStockBalances;
+        quantityStockMap = createQuantityStockMap(quantityStockBalances);
+      }
+      const cancelled = result.status === "INSPECTION_CANCELLED";
+      if (!cancelled && result.savedAt + CANCEL_SEND_VALID_MS > Date.now() &&
+          (!lastSuccessfulSend || lastSuccessfulSend.sentAt <= result.savedAt)) {
+        try {
+          saveLastSuccessfulSend({
+            sendId:payload.sendId, sentAt:result.savedAt,
+            expiresAt:result.savedAt + CANCEL_SEND_VALID_MS,
+            successCount:inspectionExpectedRows_(payload), snapshots:[], recentWorkKeys:[]
+          });
+        } catch (error) { console.warn("取消情報の保存失敗",error); }
+      }
+      if (cancelled && lastSuccessfulSend && lastSuccessfulSend.sendId === payload.sendId) {
+        try { clearLastSuccessfulSend(); } catch (_) {}
+      }
+      if (!clearPendingQuantityInspection_(payload.sendId)) {
+        setInspectionStatus_("保存結果は確認できましたが、端末記録を解除できません。管理者に確認してください。\n送信ID：" + payload.sendId,"isError");
+        return;
+      }
+      try { await saveInventoryCache(); } catch (error) { console.warn("在庫キャッシュ保存失敗",error); }
+      prepareQuantityInspectionArea();
+      const message = cancelled ? "前回の検品は取消済みです ✔" :
+        fromLookup ? "検品結果は登録済みです ✔ 再送不要" : "検品結果を送信しました ✔";
+      setInspectionStatus_(message,"isSuccess");
+      if (!fromLookup && overlap) void refreshInventoryInBackground();
+    }
+
+    async function sendQuantityInspection() {
+      if (quantityInspectionBusy || wizardSendBusy || wizardPostSendBusy) return;
+      let payload = readPendingQuantityInspection_();
+      if (payload && payload.invalid) {
+        setInspectionStatus_(pendingInspectionMessage_(payload),"isError");
+        return;
+      }
+      const lookupOnly = Boolean(payload);
+      if (!lookupOnly) {
+        if (quantityInspectionSelections.length === 0) {
+          alert("検品する品目を追加してください");
+          return;
+        }
+        const invalid = quantityInspectionSelections.find(function(item) {
+          const complete = Number(item.completedQuantity || 0);
+          const discard = Number(item.discardedQuantity || 0);
+          return !Number.isInteger(complete) || complete < 0 ||
+            !Number.isInteger(discard) || discard < 0 ||
+            complete + discard <= 0 ||
+            complete + discard > item.pendingQuantity;
+        });
+        if (invalid) {
+          alert(invalid.displayName + "の数量を確認してください");
+          return;
+        }
+        const summary = quantityInspectionSelections.map(function(item) {
+          return item.displayName + "：完成 " + item.completedQuantity +
+            item.unit + "／廃棄 " + item.discardedQuantity + item.unit;
+        }).join("\n");
+        if (!confirm("次の検品結果を送信します。\n\n" + summary)) return;
+        const sendId = "inspection-" + createBatchId();
+        payload = {
+          action:"quantityInspection", batchId:sendId, sendId:sendId,
+          location:wizardState.location, user:wizardState.user,
+          items:quantityInspectionSelections.map(function(item) {
+            return {itemCode:item.itemCode, completedQuantity:Number(item.completedQuantity || 0),
+              discardedQuantity:Number(item.discardedQuantity || 0)};
+          })
+        };
+        try {
+          // 既に別の未確認送信がある場合は上書きしない。
+          if (readPendingQuantityInspection_()) throw new Error("未確認の検品があります");
+          localStorage.setItem(QUANTITY_INSPECTION_PENDING_KEY,JSON.stringify(payload));
+          if (readPendingQuantityInspection_()?.sendId !== sendId) throw new Error("記録確認失敗");
+        } catch (_) {
+          setInspectionStatus_("端末に送信記録を保存できないため、送信を中止しました。管理者に確認してください。","isError");
+          return;
+        }
+      }
 
       inventoryMutationEpoch++;
       quantityInspectionBusy = true;
       renderCancelSendButton();
       renderQuantityInspectionRows();
-      const status = document.getElementById("quantityInspectionStatus");
-      status.className = "wizardSendStatus isVisible isSending";
-      startAnimatedDots("quantityInspectionStatus", "検品結果を送信中");
-      const sendId = "inspection-" + Date.now() + "-" +
-        Math.random().toString(36).slice(2, 8);
-
       try {
-        const response = await fetch(GAS_URL, {
-          method:"POST",
-          headers:{"Content-Type":"text/plain"},
-          body:JSON.stringify({
-            action:"quantityInspection",
-            batchId:sendId,
-            location:wizardState.location,
-            user:wizardState.user,
-            items:quantityInspectionSelections.map(function(item) {
-              return {
-                itemCode:item.itemCode,
-                displayName:item.displayName,
-                category:item.category,
-                unit:item.unit,
-                completedQuantity:item.completedQuantity,
-                discardedQuantity:item.discardedQuantity
-              };
-            })
-          })
-        });
-        const responseText = await response.text();
-        let result;
-        try {
-          result = JSON.parse(responseText);
-        } catch (error) {
-          throw new Error("送信結果を確認できませんでした。同じ内容を再送せず、管理者にこの画面を見せてください。");
+        if (!lookupOnly) {
+          startAnimatedDots("quantityInspectionStatus","検品結果を送信中");
+          let responseResult = null;
+          try {
+            const {response,responseText} = await fetchInventoryWriteResponse_(payload);
+            if (response.ok) responseResult = JSON.parse(responseText);
+          } catch (_) {}
+          if (isInspectionWriteConfirmed_(payload,responseResult)) {
+            await finishConfirmedQuantityInspection_(payload,responseResult,false);
+            return;
+          }
+          if (responseResult && responseResult.ok === false &&
+              responseResult.sendId === payload.sendId &&
+              responseResult.status === "INSPECTION_REJECTED") {
+            // 在庫未登録・元ID無効化が確定した場合だけ修正を許可。
+            if (clearPendingQuantityInspection_(payload.sendId)) {
+              setInspectionStatus_("登録していません\n" + responseResult.message,"isError");
+              return;
+            }
+          }
         }
-        if (!response.ok || !result.ok) {
-          throw new Error(result.message || result.error || "検品結果の送信に失敗しました");
+        startAnimatedDots("quantityInspectionStatus","検品の保存結果を確認中");
+        const result = await checkQuantityInspectionSaved_(payload);
+        if (result && result.status === "INSPECTION_NOT_SAVED") {
+          finishUnregisteredQuantityInspection_(payload,"前回の検品は未登録です。入力内容を確認して送信してください。");
+        } else if (result && result.status === "INSPECTION_NOT_RECEIVED") {
+          if (lookupOnly && await closeUnreceivedInspectionFromApp_(payload)) {
+            finishUnregisteredQuantityInspection_(payload,"前回の送信を無効にしました。未登録です。入力内容を確認して送信してください。");
+          } else {
+            setInspectionStatus_("前回の受付が見つかりません。保存結果を再確認してください。\n送信ID：" + payload.sendId,"isError");
+          }
+        } else if (result && result.status !== "INSPECTION_PARTIALLY_CANCELLED") {
+          await finishConfirmedQuantityInspection_(payload,result,true);
+        } else {
+          setInspectionStatus_((result ? "一部が取消済みです。管理者に確認してください。\n" : "") +
+            pendingInspectionMessage_(payload),"isError");
         }
-
-        const inspectionOverlappedRead =
-          appInitialDataLoading || currentStateDataLoading || pendingInventoryRefresh;
-        inventoryMutationEpoch++;
-        quantityInspectionBalances = Array.isArray(result.quantityInspectionBalances)
-          ? result.quantityInspectionBalances
-          : quantityInspectionBalances;
-        saveLastSuccessfulSend({
-          sendId:result.sendId || sendId,
-          sentAt:Date.now(),
-          expiresAt:Date.now() + CANCEL_SEND_VALID_MS,
-          successCount:Number(result.successCount || 0),
-          snapshots:[],
-          recentWorkKeys:[]
-        });
-        await saveInventoryCache();
-        stopAnimatedDots("quantityInspectionStatus");
-        status.className = "wizardSendStatus isVisible isSuccess";
-        status.innerText = "検品結果を送信しました ✔";
-        prepareQuantityInspectionArea();
-        status.className = "wizardSendStatus isVisible isSuccess";
-        status.innerText = "検品結果を送信しました ✔";
-        if (inspectionOverlappedRead) void refreshInventoryInBackground();
       } catch (error) {
-        stopAnimatedDots("quantityInspectionStatus");
-        status.className = "wizardSendStatus isVisible isError";
-        status.innerText = "送信失敗\n" + (error.message || String(error));
+        setInspectionStatus_(pendingInspectionMessage_(payload),"isError");
       } finally {
+        stopAnimatedDots("quantityInspectionStatus");
         quantityInspectionBusy = false;
         renderQuantityInspectionRows();
         renderCancelSendButton();
@@ -3247,6 +3445,7 @@ function changePreviousSettings() {
         button.classList.toggle("isVisible", remaining > 0);
         button.disabled =
           wizardSendBusy || quantityInspectionBusy || !appInitialDataLoaded || wizardPostSendBusy ||
+          (button.id === "quantityInspectionCancelSendButton" && Boolean(readPendingQuantityInspection_())) ||
           Boolean(wizardPendingPhotoSave && wizardPendingPhotoSave.saveAttempted && !wizardPendingPhotoSave.saveConfirmed);
 
         if (remaining > 0) {
