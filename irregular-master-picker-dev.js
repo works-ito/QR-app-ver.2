@@ -275,6 +275,108 @@
     }
   }
 
+  // 機種・品目だけ名前順。半角カナは正規化し、現行品目の漢字は読みで比較する。
+  const ITEM_NAME_READINGS = {
+    "仮設電灯分電盤": "かせつでんとうぶんでんばん",
+    "充電式保冷温庫": "じゅうでんしきほれいおんこ",
+    "業務用掃除機": "ぎょうむようそうじき",
+    "超高圧洗浄機": "ちょうこうあつせんじょうき",
+    "超高圧散水機": "ちょうこうあつさんすいき",
+    "解体用底開": "かいたいようそこびら",
+    "式高圧洗浄機": "しきこうあつせんじょうき",
+    "高圧散水機": "こうあつさんすいき",
+    "防雨型電工": "ぼううがたでんこう",
+    "防雨型延長": "ぼううがたえんちょう",
+    "屋外": "おくがい",
+    "発電機付": "はつでんきつき",
+    "特定小電力": "とくていしょうでんりょく",
+    "反射式石油": "はんしゃしきせきゆ",
+    "集塵機能付": "しゅうじんきのうつき",
+    "集塵袋付": "しゅうじんぶくろつき",
+    "同時出力": "どうじしゅつりょく",
+    "伸縮梯子": "しんしゅくはしご",
+    "樹脂天板": "じゅしてんばん",
+    "土のう袋": "どのうぶくろ",
+    "穴あき": "あなあき",
+    "丸のこ": "まるのこ",
+    "式草刈機": "しきくさかりき",
+    "灯式投光器": "とうしきとうこうき",
+    "充電式": "じゅうでんしき",
+    "発電機": "はつでんき",
+    "集塵機": "しゅうじんき",
+    "投光器": "とうこうき",
+    "矢印板": "やじるしばん",
+    "防音型": "ぼうおんがた",
+    "防音": "ぼうおん",
+    "脱着式": "だっちゃくしき",
+    "三脚付": "さんきゃくつき",
+    "三脚": "さんきゃく",
+    "散水機": "さんすいき",
+    "溶接機": "ようせつき",
+    "平台車": "ひらだいしゃ",
+    "台車": "だいしゃ",
+    "水中": "すいちゅう",
+    "低水位": "ていすいい",
+    "残水": "ざんすい",
+    "製氷機": "せいひょうき",
+    "送風機": "そうふうき",
+    "工場扇": "こうじょうせん",
+    "扇風機": "せんぷうき",
+    "緊張器": "きんちょうき",
+    "付属品": "ふぞくひん",
+    "吸込用": "すいこみよう",
+    "電動": "でんどう",
+    "石油": "せきゆ",
+    "親綱": "おやづな",
+    "重量": "じゅうりょう",
+    "小型": "こがた",
+    "安全": "あんぜん",
+    "単信": "たんしん",
+    "集塵": "しゅうじん",
+    "舗装": "ほそう",
+    "延長": "えんちょう",
+    "吐出": "はきだ",
+    "人用": "にんよう",
+    "個入": "こいり",
+    "枚入": "まいいり",
+    "分": "ぶ",
+    "板": "いた",
+    "口": "くち",
+    "型": "がた",
+    "大": "だい",
+    "中": "ちゅう",
+    "小": "しょう",
+    "付": "つき",
+    "式": "しき",
+    "袋": "ぶくろ",
+    "用": "よう",
+    "灯": "とう"
+  };
+  const ITEM_NAME_READING_KEYS = Object.keys(ITEM_NAME_READINGS).sort(function(a,b){return b.length-a.length;});
+  const ITEM_NAME_COLLATOR = new Intl.Collator("ja", {numeric:true, sensitivity:"variant"});
+
+  function itemNameSortKey(item) {
+    let name = String(item.name || item.code || "").normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+    // 桁区切りを除外し、先頭の整数・小数を数値として比較（500L → 1,000L）。
+    name = name.replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1");
+    ITEM_NAME_READING_KEYS.forEach(function(word){name = name.split(word).join(ITEM_NAME_READINGS[word]);});
+    const number = name.match(/^\d+(?:\.\d+)?/);
+    return {group:number ? 0 : /^[a-z]/.test(name) ? 1 : 2,
+      number:number ? Number(number[0]) : 0,
+      text:number ? name.slice(number[0].length) : name};
+  }
+
+  function sortItemChoices(items) {
+    // キー作成は品目ごとに1回。元の品目・管理番号・選択動作は変えない。
+    return items.map(function(item){return {item:item,key:itemNameSortKey(item)};})
+      .sort(function(a,b){
+        return a.key.group - b.key.group || a.key.number - b.key.number ||
+          ITEM_NAME_COLLATOR.compare(a.key.text,b.key.text) ||
+          ITEM_NAME_COLLATOR.compare(a.item.name,b.item.name) ||
+          ITEM_NAME_COLLATOR.compare(a.item.code,b.item.code);
+      }).map(function(entry){return entry.item;});
+  }
+
   function renderItems(category) {
     pickerState.category = category;
     pickerState.item = null;
@@ -288,11 +390,9 @@
     const target = document.getElementById("irregularMasterItemGrid");
     if (!target) return;
 
-    const choices = allChoices().filter(function(item){
+    const choices = sortItemChoices(allChoices().filter(function(item){
       return item.category === category;
-    }).sort(function(a,b){
-      return a.code.localeCompare(b.code,"ja",{numeric:true});
-    });
+    }));
 
     pickerState.itemRows = choices;
     pickerState.itemPage = 0;
