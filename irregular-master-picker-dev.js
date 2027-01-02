@@ -362,11 +362,14 @@
     const endIndex = Math.min(startIndex + ITEM_PAGE_SIZE, rows.length);
     const pageRows = rows.slice(startIndex, endIndex);
 
+    const nameCounts = new Map();
+    rows.forEach(function(item) { nameCounts.set(item.name, (nameCounts.get(item.name) || 0) + 1); });
     target.replaceChildren();
     pageRows.forEach(function(item) {
+      const detail = [nameCounts.get(item.name) > 1 ? item.code : "", item.type === "quantity" ? "数量管理" : ""].filter(Boolean).join(" ／ ");
       target.appendChild(makeChoice(
         item.name,
-        item.code + (item.type === "quantity" ? " ／ 数量管理" : " ／ 個体管理"),
+        detail,
         function(){item.type === "quantity" ? renderQuantity(item) : renderManagedIds(item)}
       ));
     });

@@ -1631,9 +1631,19 @@
 }
 
 #irregularMasterPickerDev .irregularMasterItemGrid .irregularMasterChoice {
-  min-height: 43px;
-  padding: 6px 8px;
-  font-size: 14px;
+  min-height: 50px;
+  height: 50px;
+  padding: 3px 8px;
+  font-size: clamp(14px, 4.25vw, 16px);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#irregularMasterPickerDev .irregularMasterItemGrid .irregularMasterChoice small {
+  margin-top: 2px;
+  line-height: 1.2;
 }
 
 #irregularMasterPickerDev .irregularMasterChoice small {
