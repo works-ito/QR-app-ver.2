@@ -20,7 +20,7 @@
     .then(function() { return loadScript("./compact-scanner-dev.js?v=54"); })
     .then(function() { return loadScript("./irregular-master-picker-dev.js?v=80"); })
     .then(function() { return loadScript("./irregular-entry-simplify-dev.js?v=77"); })
-    .then(function() { return loadScript("./irregular-category-ui-tuning-dev.js?v=64"); })
+    .then(function() { return loadScript("./irregular-category-ui-tuning-dev.js?v=65"); })
     .then(function() { return loadScript("./irregular-simple-id-alias-dev.js?v=42"); })
     .then(function() { return loadScript("./irregular-master-layout-dev.js?v=43"); })
     .then(function() { return loadScript("./irregular-registration-guard-dev.js?v=43"); })

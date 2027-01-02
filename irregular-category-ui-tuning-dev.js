@@ -35,9 +35,9 @@
       }
 
       #${ROOT_ID} .irregularMasterCategoryGrid .irregularMasterChoice {
-        font-size: 14px !important;
+        font-size: 15px !important;
         font-weight: 800 !important;
-        line-height: 1.28 !important;
+        line-height: 17.92px !important;
       }
       #${ROOT_ID} .irregularMasterCategoryGrid .irregularMasterChoice small {
         font-size: 11px !important;
@@ -52,6 +52,12 @@
         #${ROOT_ID} .irregularMasterCategoryGrid .irregularMasterChoice {
           padding-left: 3px !important;
           padding-right: 3px !important;
+          font-size: 14px !important;
+          line-height: 16.64px !important;
+        }
+      }
+      @media (max-width: 340px) {
+        #${ROOT_ID} .irregularMasterCategoryGrid .irregularMasterChoice {
           font-size: 13px !important;
         }
       }
