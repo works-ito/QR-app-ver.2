@@ -4847,24 +4847,32 @@ scheduleClientMetrics_();
     async function lookupUncertainWizardPhoto_(pending) {
       const info = pending.photoInfo || {};
       const requestId = String(pending.photoRequestId || "").trim();
-      const sendId = String(info.sendId || "").trim();
+      const sendId = String(info.photoType === "irregular" ? info.irregularCaseId : info.sendId || "").trim();
       if (navigator.onLine === false || !requestId || !sendId ||
-          !["shipment", "return"].includes(info.photoType)) return null;
+          !["shipment", "return", "irregular"].includes(info.photoType)) return null;
       const controller = new AbortController();
-      const timeout = setTimeout(function() { controller.abort(); }, 12000);
+      let timeout;
       try {
         document.getElementById("wizardPhotoTitleCandidate").innerText =
           "通信エラー：写真の保存結果を確認中…";
-        const response = await fetch(GAS_URL, {
-          method:"POST", headers:{"Content-Type":"text/plain"}, signal:controller.signal,
-          body:JSON.stringify({action:"lookupPhotoSaveResult",
-            photoRequestId:requestId, sendId:sendId, photoType:info.photoType})
+        const deadline = new Promise(function(_,reject) {
+          timeout = setTimeout(function() {
+            controller.abort();
+            reject(new Error("照会の応答がありません"));
+          },12000);
         });
-        if (!response.ok) return null;
-        const result = await response.json();
+        const operation=(async function() {
+          const response=await fetch(GAS_URL,{
+            method:"POST",headers:{"Content-Type":"text/plain"},signal:controller.signal,
+            body:JSON.stringify({action:"lookupPhotoSaveResult",
+              photoRequestId:requestId,sendId:sendId,photoType:info.photoType,mode:info.mode})
+          });
+          return response.ok ? await response.json() : null;
+        })();
+        const result=await Promise.race([operation,deadline]);
         if (!result || result.ok !== true || result.photoRequestId !== requestId ||
             result.sendId !== sendId || result.photoType !== info.photoType ||
-            !["SAVED","NOT_FOUND","CANCELLED","CONFLICT"].includes(result.status)) return null;
+            !["SAVED","NOT_FOUND","CANCELLED","CONFLICT","IN_PROGRESS"].includes(result.status)) return null;
         return result.status;
       } catch (_) {
         return null;
@@ -4884,6 +4892,7 @@ scheduleClientMetrics_();
       const target = document.getElementById("wizardPhotoTitleCandidate");
       if (status === "SAVED") {
         pending.saveConfirmed = true;
+        if (pending.photoInfo.photoType === "irregular") inventoryMutationEpoch++;
         target.innerText = "写真は保存済みです ✔（再送不要）";
         try {
           await finishWizardSavedPhoto(pending);
@@ -4893,11 +4902,13 @@ scheduleClientMetrics_();
         }
         return;
       }
-      if (status === "CANCELLED" || status === "CONFLICT") pending.photoLookupOnly = true;
+      if (status === "CANCELLED" || status === "CONFLICT" || status === "IN_PROGRESS") pending.photoLookupOnly = true;
       if (pending.photoLookupOnly) {
         target.innerText = status === "CANCELLED"
           ? "写真の送信は取消済みです。再送せず管理者に確認してください。"
-          : "写真の保存記録に不一致があるか、照会結果を確認できません。再送せず管理者に確認してください。";
+          : status === "IN_PROGRESS"
+            ? "写真は受付済みですが、保存完了を確認できません。少し待って保存結果を再確認してください。再送は不要です。"
+            : "写真の保存記録に不一致があるか、照会結果を確認できません。再送せず管理者に確認してください。";
         button.innerText = "保存結果を再確認";
         return;
       }
@@ -4946,23 +4957,13 @@ scheduleClientMetrics_();
         }
         pending.saveAttempted = true;
         // Explicit retries use the same frozen request. No automatic resend.
-        const controller = new AbortController();
-        const timeout = setTimeout(function() { controller.abort(); }, 60000);
-        let response, text;
-        try {
-          response = await fetch(GAS_URL, {
-            method:"POST", headers:{"Content-Type":"text/plain"},
-            signal:controller.signal, body:pending.requestBody
-          });
-          text = await response.text();
-        } finally {
-          clearTimeout(timeout);
-        }
+        const {response,responseText:text} = await fetchInventoryWriteResponse_(JSON.parse(pending.requestBody));
         let result;
         try { result = JSON.parse(text); } catch (parseError) {
           throw new Error("保存結果を確認できませんでした");
         }
         if (!response.ok || !result || result.ok !== true) {
+          if (result && ["PHOTO_IN_PROGRESS","PHOTO_CONFLICT","PHOTO_CANCELLED"].includes(result.status)) pending.photoLookupOnly = true;
           throw new Error(result && result.message ? result.message : "写真の保存結果を確認できませんでした");
         }
         pending.saveConfirmed = true;
@@ -4980,7 +4981,7 @@ scheduleClientMetrics_();
           alert("写真は保存済みです。再送信は不要です。受付画面に戻れない場合は再読み込みしてください。");
           return;
         }
-        if (pending.saveAttempted && ["shipment","return"].includes(pending.photoInfo.photoType)) {
+        if (pending.saveAttempted && ["shipment","return","irregular"].includes(pending.photoInfo.photoType)) {
           await showWizardPhotoLookupResult_(pending, button, error);
           return;
         }
