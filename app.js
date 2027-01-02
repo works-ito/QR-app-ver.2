@@ -70,7 +70,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const AUTO_RELOAD_MINUTES = 30;
     const APP_VERSION_CHECK_MS = 60 * 1000;
-    const APP_BUILD_VERSION = "2.2-photo-prefetch-v1";
+    const APP_BUILD_VERSION = "2.2-compact-payload-v1";
     let appVersionCheckTimer = null;
     let latestAppVersion = "";
     let latestAppVersionRequired = false;
@@ -6722,6 +6722,7 @@ scheduleClientMetrics_();
               body:JSON.stringify({
                 action:"getAppInitialData",
                 initialDataVersion:"status-light-v2",
+                inventoryPayloadVersion:"compact-fields-v1",
 
                 /*
                  * 索引と一緒に保存したrevisionを送る。
